@@ -119,20 +119,20 @@ Measured directly with the signed `VoxNexus-ASR-Android-v0.1.0.apk` (`6.76 MB`) 
 | **Android Mid-Range**<br>**TECNO CN7c / CAMON 40 Pro** | `Dimensity 7300` (4nm)<br>Android 16 · `arm64-v8a` (`4T`) | **`0.0619`** | **`0.0501`** | **`115 - 133 ms`** | `182 - 188 MB` |
 | **32-Bit Entry-Level**<br>**TECNO POP 7 (2 GB RAM)** | `UNISOC SC9863A` (28nm Cortex-A55)<br>Android 12 Go · `armeabi-v7a` (`4T`) | **`0.5508`** | **`0.5063`** | **`746 - 790 ms`** | `90 - 97 MB` |
 
-### 2.2 6-Tier Mobile Engine Benchmark (`AISHELL-100`) vs. Open-Source Baselines
+### 2.2 6-Tier Mobile Engine Latency Benchmark (`AISHELL-100`) vs. Open-Source Baselines
 
-Evaluated in isolated cold foreground processes on the public `AISHELL` frozen 100-utterance test set (`496.38 s`, `1,474` Chinese characters, `modified_beam_search`, `beam=4, blank_penalty=0.6`), comparing `VoxNexus-sherpa-mnn` (`VoxNexus-ASR-zh-28M-v1` W8) against upstream `alibaba/MNN 3.6.2` and `sherpa-onnx v2.0.2` (`ONNX Runtime 1.28.2`):
+Evaluated in isolated cold foreground processes on 100 utterances from the public `AISHELL-1` test split (`496.38 s`, `modified_beam_search`, `beam=4, blank_penalty=0.6`), comparing `VoxNexus-sherpa-mnn` (`VoxNexus-ASR-zh-28M-v1` W8) against upstream `alibaba/MNN 3.6.2` and `sherpa-onnx v2.0.2` (`ONNX Runtime 1.28.2`):
 
-| Mobile Device & SoC | Threads | `VoxNexus` Stream `RTF`<br>(vs. Upstream MNN) | Active Chunk `P50 / P95` | `VoxNexus` Offline `RTF`<br>(Utt `P50`) | Cold Load<br>(vs. `sherpa-onnx` 23M) | Peak Process `PSS` | `AISHELL-100` `CER%` |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Galaxy S25 Ultra** (Snapdragon 8 Elite) | `2T` | **`0.0138`** (`-36.8%`) | `12.1 / 15.7 ms` | **`0.0141`** (`65.9 ms`) | **`56.7 ms`** (vs `445.8 ms`) | `149.4 MiB` | **`5.22%`** (ORT 23M `6.11%`) |
-| **Google Pixel 8** (Tensor G3) | `4T` | **`0.0251`** (`-58.3%`) | `22.3 / 28.9 ms` | **`0.0324`** (`165.7 ms`) | **`108.6 ms`** (vs `932.0 ms`) | `145.7 MiB` | **`5.22%`** (ORT 23M `6.11%`) |
-| **TECNO CN7c** (Dimensity 7300) | `4T` | **`0.0399`** (`-43.8%`) | `34.3 / 52.1 ms` | **`0.0382`** (`182.9 ms`) | **`128.3 ms`** (vs `1.45 s`) | `184.9 MiB` | **`5.22%`** (ORT 23M `6.04%`) |
-| **Motorola Moto G05** (Helio G81) | `2T` | **`0.1311`** (`-37.8%`) | `116.3 / 155.0 ms` | **`0.1375`** (`590 ms`) | **`312.4 ms`** (vs `4.12 s`) | `134.7 MiB` | **`5.22%`** (ORT 23M `6.11%`) |
-| **TECNO POP 7** (32-bit Android Go) | `4T` | **`0.3888`** (`-37.6%`) | `341.1 / 440.2 ms` | **`0.3856`** (`1.82 s`) | **`720.6 ms`** (vs `11.25 s`) | `85.8 MiB` | **`5.22%`** (100/100 utts) |
-| *Cross-OS Ref: iPhone 16 Pro (A18 Pro)* | `2T` | `0.0126` (`-27.1%`) | `11.1 / 13.2 ms` | `0.0131` (`59.3 ms`) | `49.9 ms` (vs `271.2 ms`) | `82.3 MiB` (`phys`) | **`5.22%`** |
+| Mobile Device & SoC | Threads | `VoxNexus` Stream `RTF`<br>(vs. Upstream MNN) | Active Chunk `P50 / P95` | `VoxNexus` Offline `RTF`<br>(Utt `P50`) | Cold Load<br>(vs. `sherpa-onnx` 23M) | Peak Process `PSS` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Galaxy S25 Ultra** (Snapdragon 8 Elite) | `2T` | **`0.0138`** (`-36.8%`) | `12.1 / 15.7 ms` | **`0.0141`** (`65.9 ms`) | **`56.7 ms`** (vs `445.8 ms`) | `149.4 MiB` |
+| **Google Pixel 8** (Tensor G3) | `4T` | **`0.0251`** (`-58.3%`) | `22.3 / 28.9 ms` | **`0.0324`** (`165.7 ms`) | **`108.6 ms`** (vs `932.0 ms`) | `145.7 MiB` |
+| **TECNO CN7c** (Dimensity 7300) | `4T` | **`0.0399`** (`-43.8%`) | `34.3 / 52.1 ms` | **`0.0382`** (`182.9 ms`) | **`128.3 ms`** (vs `1.45 s`) | `184.9 MiB` |
+| **Motorola Moto G05** (Helio G81) | `2T` | **`0.1311`** (`-37.8%`) | `116.3 / 155.0 ms` | **`0.1375`** (`590 ms`) | **`312.4 ms`** (vs `4.12 s`) | `134.7 MiB` |
+| **TECNO POP 7** (32-bit Android Go) | `4T` | **`0.3888`** (`-37.6%`) | `341.1 / 440.2 ms` | **`0.3856`** (`1.82 s`) | **`720.6 ms`** (vs `11.25 s`) | `85.8 MiB` |
+| *Cross-OS Ref: iPhone 16 Pro (A18 Pro)* | `2T` | `0.0126` (`-27.1%`) | `11.1 / 13.2 ms` | `0.0131` (`59.3 ms`) | `49.9 ms` (vs `271.2 ms`) | `82.3 MiB` (`phys`) |
 
-- **English Accuracy Baseline ([`VoxNexus-ASR-en-24M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1), `24.3M` params, `vocab=756`)**: Achieves **`4.62%` WER** on `LibriSpeech test-clean` and **`6.85%` micro-WER** across a 4-domain real speech benchmark (`LibriSpeech clean/other + AMI + Earnings22`, `332.8 s`), outputting native capitalization and punctuation.
+- **Official [`Open VN`](https://github.com/VoxNexusAI/voxnexus-asr-bench) Benchmark Accuracy**: [`VoxNexus-ASR-zh-28M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1) achieves **`11.35%` offline / `12.76%` streaming (`0.96 s`) CER** across 20 Mandarin components (`380.0 h`), and [`VoxNexus-ASR-en-24M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1) achieves **`11.81%` offline / `13.09%` streaming (`0.96 s`) WER** across 27 English components (`865.6 h`, **`7.98%` / `8.94%` WER** on the 7 Open ASR Leaderboard sets), outputting native capitalization and punctuation.
 
 ---
 
