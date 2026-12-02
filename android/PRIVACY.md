@@ -34,4 +34,4 @@ The `VoxNexus ASR` Android client processes all speech audio and transcriptions 
 
 ## 4. Contact
 
-For privacy or security inquiries, please contact: `opensource@voxnexus.ai`.
+For privacy or security inquiries, please contact: `developer@voxnexus.ai`.

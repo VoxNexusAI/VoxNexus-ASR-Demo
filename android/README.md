@@ -167,8 +167,8 @@ flowchart TD
 | **2. Android `arm64-v8a` SDK** | [`VoxNexusAI/VoxNexus-sherpa-mnn`](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn) | `v0.1.0` | `VoxNexus-sherpa-mnn-v0.1.0-android-arm64-v8a.tar.gz` (`7.72 MB`) | Staged at `third_party/VoxNexus-sherpa-mnn/arm64-v8a/` via `./scripts/fetch-prebuilt-sdk.sh` | Apache-2.0 |
 | **3. Android `armeabi-v7a` SDK** | [`VoxNexusAI/VoxNexus-sherpa-mnn`](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn) | `v0.1.0` | `VoxNexus-sherpa-mnn-v0.1.0-android-armeabi-v7a.tar.gz` (`7.01 MB`) | Staged at `third_party/VoxNexus-sherpa-mnn/armeabi-v7a/` via `./scripts/fetch-prebuilt-sdk.sh` | Apache-2.0 |
 | **4. Bundled Voice Activity Detector** | `Silero VAD` | MIT | `silero_vad.mnn` (bundled in APK) | `app/src/main/assets/vad/silero_vad.mnn` (unpacked automatically on first launch) | MIT |
-| **5. Chinese `.zip` Model Bundle** | [`voxnexusai/VoxNexus-ASR-zh-28M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1) | `v1` | `VoxNexus-ASR-zh-mnn.zip` (`29.51 MiB`)<br>`SHA-256: e18cdf78fcda4106...` | Imported at runtime into `/sdcard/Android/data/ai.voxnexus.asr.demo/files/models/zh/` | VoxNexus ASR Community 1.0 |
-| **6. English `.zip` Model Bundle** | [`voxnexusai/VoxNexus-ASR-en-24M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1) | `v1` | `VoxNexus-ASR-en-mnn.zip` (`24.50 MiB`)<br>`SHA-256: 4d8f9147e3e2fdfe...` | Imported at runtime into `/sdcard/Android/data/ai.voxnexus.asr.demo/files/models/en/` | VoxNexus ASR Community 1.0 |
+| **5. Chinese `.zip` Model Bundle** | [`voxnexusai/VoxNexus-ASR-zh-28M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1) | `v1` | `VoxNexus-ASR-zh-mnn.zip` (`29.51 MiB`)<br>`SHA-256: 1fb560b15c0a6ed0...` | Imported at runtime into `/sdcard/Android/data/ai.voxnexus.asr.demo/files/models/zh/` | VoxNexus ASR Community 1.0 |
+| **6. English `.zip` Model Bundle** | [`voxnexusai/VoxNexus-ASR-en-24M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1) | `v1` | `VoxNexus-ASR-en-mnn.zip` (`24.50 MiB`)<br>`SHA-256: 5669503f4cb00074...` | Imported at runtime into `/sdcard/Android/data/ai.voxnexus.asr.demo/files/models/en/` | VoxNexus ASR Community 1.0 |
 | **7. Companion Web Arena Space** | [`VoxNexusAI/VoxNexus-ASR-Space`](https://github.com/VoxNexusAI/VoxNexus-ASR-Space) | `v0.1.0` | [`voxnexusai/voxnexus-asr-demo`](https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo) | Zero-install browser evaluation & multi-model comparison | Apache-2.0 |
 
 ---
@@ -318,7 +318,7 @@ apksigner verify --print-certs VoxNexus-ASR-Android-v0.1.0.apk
 
 - **Bug Reports & Questions**: Please open a **GitHub Issue** in this repository.
 - **External Pull Requests**: External PRs are not merged directly at this stage while releases are synchronized from audited upstream snapshots.
-- **Security Vulnerabilities**: Report privately to **`opensource@voxnexus.ai`**.
+- **Security Vulnerabilities**: Report privately to **`developer@voxnexus.ai`**.
 - **License Summary**:
   - **Application Source Code & JNI Bridge**: [Apache License 2.0](LICENSE)
   - **Inference Runtime (`VoxNexus-sherpa-mnn`, `alibaba/MNN 3.6.2`, `sherpa-mnn`)**: Apache License 2.0 (see [`NOTICE`](NOTICE) and [`licenses/mnn-sherpa-third-party.txt`](licenses/mnn-sherpa-third-party.txt))

@@ -116,8 +116,6 @@ You are responsible for obtaining any consents and providing any notices that yo
 
 8.2 No rights are granted by implication or estoppel. All rights not expressly granted are reserved.
 
-8.3 **Watermarks.** The Model may contain watermarks or other technical identifiers embedded by VoxNexus. You must not intentionally remove, alter, obscure or circumvent them, or help others to do so. Changes to such identifiers that occur incidentally while creating a Derivative Model in good faith are not a breach of this Section.
-
 ---
 
 ## 9. Disclaimer of Warranty

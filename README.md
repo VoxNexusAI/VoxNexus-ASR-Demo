@@ -289,7 +289,7 @@ cd web && ./run-local.sh
 ## 7. Community, Security & License
 
 - **Bug Reports & Questions**: Open an issue on GitHub Issues.
-- **Security Disclosures**: Report privately to **`opensource@voxnexus.ai`**.
+- **Security Disclosures**: Report privately to **`developer@voxnexus.ai`**.
 - **License Summary**:
   - **Client & Web Studio Source Code (`android/`, `ios/`, `macos/`, `windows/`, `linux/`, `web/`)**: [Apache License 2.0](LICENSE) (`Copyright 2026 VoxNexus`)
   - **Inference Engine (`VoxNexus-sherpa-mnn`, `alibaba/MNN 3.6.2`, `sherpa-mnn`)**: Apache License 2.0 (see [`NOTICE`](NOTICE))
