@@ -1,0 +1,32 @@
+# Copyright (c) 2026 VoxNexus
+# Licensed under the Apache License, Version 2.0
+#
+# Personal & intranet self-hosted deployment for VoxNexus OpenASR Web Studio.
+# Supports both linux/amd64 and linux/arm64 hosts (e.g., Linux workstations,
+# Apple Silicon Docker Desktop, Raspberry Pi 5 / ARM64 servers).
+#
+# Quick start:
+#   cd web
+#   mkdir -p models/zh models/en
+#   docker compose up --build -d
+
+services:
+  voxnexus-openasr-web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    container_name: voxnexus-openasr-web
+    ports:
+      - "7860:7860"
+    environment:
+      - VOXNEXUS_HOST=0.0.0.0
+      - VOXNEXUS_PORT=7860
+      - VOXNEXUS_MODELS_DIR=/models
+      # Optional: pass HF_TOKEN for automatic first-boot gated model download
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      # Mount local ./models/{zh,en} read-only for air-gapped deployments.
+      # Browser .zip uploads and in-app HF_TOKEN downloads automatically fall
+      # back to writable container cache storage when /models is read-only.
+      - ./models:/models:ro
+    restart: unless-stopped

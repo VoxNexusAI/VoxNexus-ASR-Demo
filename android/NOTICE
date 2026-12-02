@@ -1,0 +1,26 @@
+VoxNexus ASR Android Client (VoxNexus-ASR-Demo / android)
+Copyright 2026 VoxNexus
+VoxNexus is a trademark of CYBERNEXUS TECHNOLOGY PTE. LTD.
+
+This product includes software developed by VoxNexus
+(https://voxnexus.ai / https://github.com/VoxNexusAI).
+
+Application & JNI Bridge License:
+  Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Companion Runtime & Third-Party Open-Source Components:
+  1. VoxNexus-sherpa-mnn (https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn)
+     Copyright 2026 VoxNexus — Apache License 2.0
+  2. MNN v3.6.2 (https://github.com/alibaba/MNN)
+     Copyright 2018 Alibaba Group Holding Limited — Apache License 2.0
+  3. sherpa-mnn / sherpa-onnx (https://github.com/k2-fsa/sherpa-onnx)
+     Copyright 2022-2024 Xiaomi Corporation & Contributors — Apache License 2.0
+  4. Silero VAD (https://github.com/snakers4/silero-vad)
+     Copyright 2020-present Silero Team — MIT License
+     (Bundled at app/src/main/assets/vad/silero_vad.mnn alongside LICENSE_SILERO_VAD.txt)
+
+Model Weights Notice:
+  No VoxNexus-ASR speech recognition model weights are bundled in this repository or APK.
+  VoxNexus-ASR-zh and VoxNexus-ASR-en weights are distributed via gated repositories on
+  Hugging Face (https://huggingface.co/voxnexusai) under the VoxNexus ASR Community License 1.0.
+  Free for evaluation; register for commercial use at https://voxnexus.ai/community-license/register.

@@ -1,0 +1,54 @@
+# macOS / Finder
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# iOS & macOS Xcode build & staged SDK artifacts
+ios/third_party/
+ios/build/
+ios/DerivedData/
+macos/third_party/
+macos/build/
+macos/DerivedData/
+**/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.ipa
+*.pkg
+*.dmg
+*.dSYM.zip
+*.dSYM
+
+# Android build & staged SDK artifacts
+android/.gradle/
+android/.cxx/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/app/.cxx/
+android/third_party/
+*.apk
+*.aab
+*.iml
+
+# Desktop / Web / Python / Misc temporary files
+linux/build/
+linux/third_party/
+windows/build/
+windows/third_party/
+web/.venv/
+web/venv/
+web/runtime/
+web/models/
+web/__pycache__/
+build/
+dist/
+third_party/
+__pycache__/
+*.pyc
+*.log
+*.tmp
+*.swp

@@ -1,0 +1,326 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B1BAEC63AD4CD4D6FC58B1C8 /* AppleSysHelpers.c in Sources */ = {isa = PBXBuildFile; fileRef = AF084C0CCA7D64383E2A2E44 /* AppleSysHelpers.c */; };
+		2BB07CA1EDBB7E597EF60DE7 /* ModelRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 098DA653E2FB3F75FA59FF81 /* ModelRepository.swift */; };
+		254B65DB917FD6FD3422EBAB /* SherpaMnnBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4025036A80442FC8A56AAC22 /* SherpaMnnBridge.swift */; };
+		7800FDC841D28949F93DA919 /* AudioCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AAB266DB744C636F0133C8F /* AudioCaptureService.swift */; };
+		0F9484DA36FD0B2F3E70A6C7 /* VoxNexusOpenASRApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48CDD73C0F8A723EDF18471B /* VoxNexusOpenASRApp.swift */; };
+		A944CADAEC9AC9E0D47A3C96 /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 280B003EC6E56C0E438AD6C7 /* AppViewModel.swift */; };
+		FBADA35905E50EB34A7C2699 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 998B7B6A3DBC2A4435FE5462 /* ContentView.swift */; };
+		BD129BDEB92D8179BA243CEB /* SheetsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4132B8CD946D6DBEA2CF3DB3 /* SheetsView.swift */; };
+		27F4FF2B6F41E3CA5FFDA817 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4829165FE136E85070E68DA4 /* Assets.xcassets */; };
+		C1AD7966896408EEF46B4A4B /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 712CB03416EE72586B74BEBB /* PrivacyInfo.xcprivacy */; };
+		1F6847EFD184F72F409164A2 /* silero_vad.mnn in Resources */ = {isa = PBXBuildFile; fileRef = B9CF89087AAACADEE75675AE /* silero_vad.mnn */; };
+		A0C9DCC91FE6155D6E620C55 /* LICENSE_SILERO_VAD.txt in Resources */ = {isa = PBXBuildFile; fileRef = 6A064B3B26FBFCB734AEA0EB /* LICENSE_SILERO_VAD.txt */; };
+		F6906E0C34B2C1A44CA0383C /* sample_zh_16k.wav in Resources */ = {isa = PBXBuildFile; fileRef = 175989340D3DCAB30DCC4739 /* sample_zh_16k.wav */; };
+		CFBFD1148E095F44A969B66E /* sample_en_16k.wav in Resources */ = {isa = PBXBuildFile; fileRef = CD1F5F0B1BAFDCBC8521BA17 /* sample_en_16k.wav */; };
+		E031E4D698A8B5AA92001D37 /* MODEL_LICENSE_DEFAULT.txt in Resources */ = {isa = PBXBuildFile; fileRef = 06E2C127CB8F4E6D63FA0F61 /* MODEL_LICENSE_DEFAULT.txt */; };
+		2BA354B3340895B521497940 /* MODEL_NOTICE_ZH.txt in Resources */ = {isa = PBXBuildFile; fileRef = 4534E01D9F16376BFBA09B2D /* MODEL_NOTICE_ZH.txt */; };
+		5A983300D2F95C43537AE2F0 /* MODEL_NOTICE_EN.txt in Resources */ = {isa = PBXBuildFile; fileRef = 7B212424F8A9A5AB4BA54E13 /* MODEL_NOTICE_EN.txt */; };
+		F660167A145AB629C7504AE6 /* THIRD_PARTY_NOTICES.txt in Resources */ = {isa = PBXBuildFile; fileRef = 89387D5F7180239210DC2FCE /* THIRD_PARTY_NOTICES.txt */; };
+		A50580DBDD54BE70DD3BF49A /* voxnexus-logo-light.png in Resources */ = {isa = PBXBuildFile; fileRef = 3C49EED357359401D7F39B89 /* voxnexus-logo-light.png */; };
+		339CA825465C464F3FD5F8D2 /* voxnexus-logo-dark.png in Resources */ = {isa = PBXBuildFile; fileRef = 99015D5095DD40CF35A987CF /* voxnexus-logo-dark.png */; };
+		03C228D5D179A6D7D680A2C9 /* VoxNexusSherpaMnn.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9F495C698D53709320E5DAD4 /* VoxNexusSherpaMnn.xcframework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		AF084C0CCA7D64383E2A2E44 /* AppleSysHelpers.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = "AppleSysHelpers.c"; path = "VoxNexusOpenASR/Native/AppleSysHelpers.c"; sourceTree = "<group>"; };
+		098DA653E2FB3F75FA59FF81 /* ModelRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ModelRepository.swift"; path = "VoxNexusOpenASR/Engine/ModelRepository.swift"; sourceTree = "<group>"; };
+		4025036A80442FC8A56AAC22 /* SherpaMnnBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SherpaMnnBridge.swift"; path = "VoxNexusOpenASR/Engine/SherpaMnnBridge.swift"; sourceTree = "<group>"; };
+		1AAB266DB744C636F0133C8F /* AudioCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AudioCaptureService.swift"; path = "VoxNexusOpenASR/Engine/AudioCaptureService.swift"; sourceTree = "<group>"; };
+		48CDD73C0F8A723EDF18471B /* VoxNexusOpenASRApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VoxNexusOpenASRApp.swift"; path = "VoxNexusOpenASR/UI/VoxNexusOpenASRApp.swift"; sourceTree = "<group>"; };
+		280B003EC6E56C0E438AD6C7 /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppViewModel.swift"; path = "VoxNexusOpenASR/UI/AppViewModel.swift"; sourceTree = "<group>"; };
+		998B7B6A3DBC2A4435FE5462 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ContentView.swift"; path = "VoxNexusOpenASR/UI/ContentView.swift"; sourceTree = "<group>"; };
+		4132B8CD946D6DBEA2CF3DB3 /* SheetsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SheetsView.swift"; path = "VoxNexusOpenASR/UI/SheetsView.swift"; sourceTree = "<group>"; };
+		F64793EBE6FB22E9D01265DD /* AppleSysHelpers.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "AppleSysHelpers.h"; path = "VoxNexusOpenASR/Native/AppleSysHelpers.h"; sourceTree = "<group>"; };
+		A91E705D96E4A42B42A2D995 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "Config/Info.plist"; sourceTree = "<group>"; };
+		F8BF26A9B4449B1BCCFA6301 /* VoxNexusOpenASR-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "VoxNexusOpenASR-Bridging-Header.h"; path = "Config/VoxNexusOpenASR-Bridging-Header.h"; sourceTree = "<group>"; };
+		4829165FE136E85070E68DA4 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "VoxNexusOpenASR/Assets.xcassets"; sourceTree = "<group>"; };
+		712CB03416EE72586B74BEBB /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = "PrivacyInfo.xcprivacy"; path = "Config/PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
+		B9CF89087AAACADEE75675AE /* silero_vad.mnn */ = {isa = PBXFileReference; lastKnownFileType = file; name = "silero_vad.mnn"; path = "VoxNexusOpenASR/Resources/silero_vad.mnn"; sourceTree = "<group>"; };
+		6A064B3B26FBFCB734AEA0EB /* LICENSE_SILERO_VAD.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "LICENSE_SILERO_VAD.txt"; path = "VoxNexusOpenASR/Resources/LICENSE_SILERO_VAD.txt"; sourceTree = "<group>"; };
+		175989340D3DCAB30DCC4739 /* sample_zh_16k.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = "sample_zh_16k.wav"; path = "VoxNexusOpenASR/Resources/sample_zh_16k.wav"; sourceTree = "<group>"; };
+		CD1F5F0B1BAFDCBC8521BA17 /* sample_en_16k.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; name = "sample_en_16k.wav"; path = "VoxNexusOpenASR/Resources/sample_en_16k.wav"; sourceTree = "<group>"; };
+		06E2C127CB8F4E6D63FA0F61 /* MODEL_LICENSE_DEFAULT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "MODEL_LICENSE_DEFAULT.txt"; path = "VoxNexusOpenASR/Resources/MODEL_LICENSE_DEFAULT.txt"; sourceTree = "<group>"; };
+		4534E01D9F16376BFBA09B2D /* MODEL_NOTICE_ZH.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "MODEL_NOTICE_ZH.txt"; path = "VoxNexusOpenASR/Resources/MODEL_NOTICE_ZH.txt"; sourceTree = "<group>"; };
+		7B212424F8A9A5AB4BA54E13 /* MODEL_NOTICE_EN.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "MODEL_NOTICE_EN.txt"; path = "VoxNexusOpenASR/Resources/MODEL_NOTICE_EN.txt"; sourceTree = "<group>"; };
+		89387D5F7180239210DC2FCE /* THIRD_PARTY_NOTICES.txt */ = {isa = PBXFileReference; lastKnownFileType = text; name = "THIRD_PARTY_NOTICES.txt"; path = "VoxNexusOpenASR/Resources/THIRD_PARTY_NOTICES.txt"; sourceTree = "<group>"; };
+		3C49EED357359401D7F39B89 /* voxnexus-logo-light.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = "voxnexus-logo-light.png"; path = "VoxNexusOpenASR/Resources/voxnexus-logo-light.png"; sourceTree = "<group>"; };
+		99015D5095DD40CF35A987CF /* voxnexus-logo-dark.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = "voxnexus-logo-dark.png"; path = "VoxNexusOpenASR/Resources/voxnexus-logo-dark.png"; sourceTree = "<group>"; };
+		9F495C698D53709320E5DAD4 /* VoxNexusSherpaMnn.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = VoxNexusSherpaMnn.xcframework; path = third_party/VoxNexusSherpaMnn.xcframework; sourceTree = "<group>"; };
+		74912A69A2F24445A7BD7BDF /* VoxNexusOpenASR.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = VoxNexusOpenASR.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		FF62582130A6225D4D875FAC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				03C228D5D179A6D7D680A2C9 /* VoxNexusSherpaMnn.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		030E623C5CE53F66114CF481 = {
+			isa = PBXGroup;
+			children = (
+				AF084C0CCA7D64383E2A2E44 /* AppleSysHelpers.c */,
+				098DA653E2FB3F75FA59FF81 /* ModelRepository.swift */,
+				4025036A80442FC8A56AAC22 /* SherpaMnnBridge.swift */,
+				1AAB266DB744C636F0133C8F /* AudioCaptureService.swift */,
+				48CDD73C0F8A723EDF18471B /* VoxNexusOpenASRApp.swift */,
+				280B003EC6E56C0E438AD6C7 /* AppViewModel.swift */,
+				998B7B6A3DBC2A4435FE5462 /* ContentView.swift */,
+				4132B8CD946D6DBEA2CF3DB3 /* SheetsView.swift */,
+				F64793EBE6FB22E9D01265DD /* AppleSysHelpers.h */,
+				A91E705D96E4A42B42A2D995 /* Info.plist */,
+				F8BF26A9B4449B1BCCFA6301 /* VoxNexusOpenASR-Bridging-Header.h */,
+				4829165FE136E85070E68DA4 /* Assets.xcassets */,
+				712CB03416EE72586B74BEBB /* PrivacyInfo.xcprivacy */,
+				B9CF89087AAACADEE75675AE /* silero_vad.mnn */,
+				6A064B3B26FBFCB734AEA0EB /* LICENSE_SILERO_VAD.txt */,
+				175989340D3DCAB30DCC4739 /* sample_zh_16k.wav */,
+				CD1F5F0B1BAFDCBC8521BA17 /* sample_en_16k.wav */,
+				06E2C127CB8F4E6D63FA0F61 /* MODEL_LICENSE_DEFAULT.txt */,
+				4534E01D9F16376BFBA09B2D /* MODEL_NOTICE_ZH.txt */,
+				7B212424F8A9A5AB4BA54E13 /* MODEL_NOTICE_EN.txt */,
+				89387D5F7180239210DC2FCE /* THIRD_PARTY_NOTICES.txt */,
+				3C49EED357359401D7F39B89 /* voxnexus-logo-light.png */,
+				99015D5095DD40CF35A987CF /* voxnexus-logo-dark.png */,
+				9F495C698D53709320E5DAD4 /* VoxNexusSherpaMnn.xcframework */,
+				B24EE28E673CC2BF14BBB6B5 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B24EE28E673CC2BF14BBB6B5 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				74912A69A2F24445A7BD7BDF /* VoxNexusOpenASR.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		488CDCF33BF901150F0767B4 /* VoxNexusOpenASR */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = EB84F4C35B7C5C69482D887A /* Build configuration list for PBXNativeTarget "VoxNexusOpenASR" */;
+			buildPhases = (
+				02CCDF97C11FFF0FE26F516F /* Sources */,
+				FF62582130A6225D4D875FAC /* Frameworks */,
+				358BB06DCE2D0137E1A75EA8 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = VoxNexusOpenASR;
+			productName = VoxNexusOpenASR;
+			productReference = 74912A69A2F24445A7BD7BDF /* VoxNexusOpenASR.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		2F2D2C8095AB9308800F7959 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					488CDCF33BF901150F0767B4 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = 7ED36FB217091D7EA50827D3 /* Build configuration list for PBXProject "VoxNexusOpenASR" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 030E623C5CE53F66114CF481;
+			productRefGroup = B24EE28E673CC2BF14BBB6B5 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				488CDCF33BF901150F0767B4 /* VoxNexusOpenASR */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		358BB06DCE2D0137E1A75EA8 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				27F4FF2B6F41E3CA5FFDA817 /* Assets.xcassets in Resources */,
+				C1AD7966896408EEF46B4A4B /* PrivacyInfo.xcprivacy in Resources */,
+				1F6847EFD184F72F409164A2 /* silero_vad.mnn in Resources */,
+				A0C9DCC91FE6155D6E620C55 /* LICENSE_SILERO_VAD.txt in Resources */,
+				F6906E0C34B2C1A44CA0383C /* sample_zh_16k.wav in Resources */,
+				CFBFD1148E095F44A969B66E /* sample_en_16k.wav in Resources */,
+				E031E4D698A8B5AA92001D37 /* MODEL_LICENSE_DEFAULT.txt in Resources */,
+				2BA354B3340895B521497940 /* MODEL_NOTICE_ZH.txt in Resources */,
+				5A983300D2F95C43537AE2F0 /* MODEL_NOTICE_EN.txt in Resources */,
+				F660167A145AB629C7504AE6 /* THIRD_PARTY_NOTICES.txt in Resources */,
+				A50580DBDD54BE70DD3BF49A /* voxnexus-logo-light.png in Resources */,
+				339CA825465C464F3FD5F8D2 /* voxnexus-logo-dark.png in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		02CCDF97C11FFF0FE26F516F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B1BAEC63AD4CD4D6FC58B1C8 /* AppleSysHelpers.c in Sources */,
+				2BB07CA1EDBB7E597EF60DE7 /* ModelRepository.swift in Sources */,
+				254B65DB917FD6FD3422EBAB /* SherpaMnnBridge.swift in Sources */,
+				7800FDC841D28949F93DA919 /* AudioCaptureService.swift in Sources */,
+				0F9484DA36FD0B2F3E70A6C7 /* VoxNexusOpenASRApp.swift in Sources */,
+				A944CADAEC9AC9E0D47A3C96 /* AppViewModel.swift in Sources */,
+				FBADA35905E50EB34A7C2699 /* ContentView.swift in Sources */,
+				BD129BDEB92D8179BA243CEB /* SheetsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		1B57268C1EA09FFDC8695408 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+			};
+			name = Debug;
+		};
+		6F107CC0C37004E5F281C1F3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				MTL_ENABLE_DEBUG_INFO = NO;
+			};
+			name = Release;
+		};
+		7736CEFC0E37373095C40E6A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 2;
+				DEBUG_INFORMATION_FORMAT = "dwarf";
+				GENERATE_INFOPLIST_FILE = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				INFOPLIST_FILE = Config/Info.plist;
+				MARKETING_VERSION = 0.1.0;
+				ONLY_ACTIVE_ARCH = YES;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lz",
+					"-lc++",
+					"-framework",
+					"Accelerate",
+					"-framework",
+					"CoreML",
+					"-framework",
+					"AVFoundation",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.voxnexus.openasr;
+				PRODUCT_NAME = VoxNexusOpenASR;
+				SWIFT_OBJC_BRIDGING_HEADER = "Config/VoxNexusOpenASR-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				SDKROOT = iphoneos;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_IDENTITY = "-";
+			};
+			name = Debug;
+		};
+		F788165B7C055CD0C4412DAC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 2;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				GENERATE_INFOPLIST_FILE = NO;
+				GCC_OPTIMIZATION_LEVEL = 2;
+				INFOPLIST_FILE = Config/Info.plist;
+				MARKETING_VERSION = 0.1.0;
+				ONLY_ACTIVE_ARCH = NO;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lz",
+					"-lc++",
+					"-framework",
+					"Accelerate",
+					"-framework",
+					"CoreML",
+					"-framework",
+					"AVFoundation",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.voxnexus.openasr;
+				PRODUCT_NAME = VoxNexusOpenASR;
+				SWIFT_OBJC_BRIDGING_HEADER = "Config/VoxNexusOpenASR-Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				SDKROOT = iphoneos;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_IDENTITY = "-";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		7ED36FB217091D7EA50827D3 /* Build configuration list for PBXProject "VoxNexusOpenASR" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1B57268C1EA09FFDC8695408 /* Debug */,
+				6F107CC0C37004E5F281C1F3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		EB84F4C35B7C5C69482D887A /* Build configuration list for PBXNativeTarget "VoxNexusOpenASR" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7736CEFC0E37373095C40E6A /* Debug */,
+				F788165B7C055CD0C4412DAC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 2F2D2C8095AB9308800F7959 /* Project object */;
+}
