@@ -16,8 +16,8 @@
 
 | Track | Channel & Artifact | Target Users & Signing Profile |
 | --- | --- | --- |
-| **Track A: Official Store** | **Mac App Store & TestFlight**<br>(`ai.voxnexus.openasr` Universal App record) | Zero-setup installation for macOS users; ships with `Config/VoxNexusOpenASR-AppStore.entitlements` (App Sandbox enabled), opaque RGB `AppIcon.appiconset` (`16 px` to `1024 px`), `PrivacyInfo.xcprivacy`, and `ITSAppUsesNonExemptEncryption = false`. |
-| **Track B: Open-Source Release** | **GitHub Releases**<br>`VoxNexus-OpenASR-v0.1.0-macos-universal.dmg` (`9.7 MB`, `SHA-256: 98e2d3331c39075bcd3062e2dd484bc743ec0617b27ac83b5ded338ae7c5fcc7`) | Drag-and-drop universal (`arm64` + `x86_64`) `.app` disk image built via `./scripts/build-macos-dmg.sh` using `Config/VoxNexusOpenASR-Direct.entitlements` (supports Developer ID signing + `notarytool` notarization, as well as out-of-the-box local ad-hoc builds and headless CLI benchmark flags). |
+| **Track A: Standalone Notarized DMG *(Recommended)*** | **GitHub Releases**<br>`VoxNexus-OpenASR-v0.1.0-macos-universal.dmg` (`9.7 MB`, `SHA-256: 98e2d3331c39075bcd3062e2dd484bc743ec0617b27ac83b5ded338ae7c5fcc7`) | Permanent drag-and-drop universal (`arm64` + `x86_64`) `.app` disk image built via `./scripts/build-macos-dmg.sh` using `Config/VoxNexusOpenASR-Direct.entitlements` (Developer ID signed + Apple `notarytool` notarized, zero 90-day beta expiry). |
+| **Track B: Optional TestFlight Beta** | **[`TestFlight Public Beta`](https://testflight.apple.com/join/jUEGs7RE)**<br>(`ai.voxnexus.openasr` `v0.1.0 Build 3`) | Alternative sandboxed beta channel (`Config/VoxNexusOpenASR-AppStore.entitlements`, `app-sandbox = true`, `PrivacyInfo.xcprivacy`, `ITSAppUsesNonExemptEncryption = false`). |
 
 ---
 

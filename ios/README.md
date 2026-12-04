@@ -2,6 +2,7 @@
 
 **Standalone native iOS & iPadOS SwiftUI reference application (`VoxNexus OpenASR`, Bundle ID `ai.voxnexus.openasr`, iOS 16.0+) for 100% on-device streaming and offline speech recognition powered by [`VoxNexusAI/VoxNexus-sherpa-mnn`](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn) `v0.1.0` and MIT-licensed [`Silero VAD`](https://github.com/snakers4/silero-vad).**
 
+- **TestFlight Public Beta *(Recommended 1-Tap iPhone/iPad Install)***: <https://testflight.apple.com/join/jUEGs7RE>
 - **Xcode Project**: `ios/VoxNexusOpenASR.xcodeproj` (Scheme: `VoxNexusOpenASR`)
 - **Deployment Target**: `iOS 16.0+` (`iphoneos` `arm64` & `iphonesimulator` universal `arm64` + `x86_64`, iPhone & iPad)
 - **Chinese Model (`.zip` `29.51 MiB`)**: <https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1>
@@ -16,7 +17,7 @@
 
 | Track | Channel & Artifact | Target Users & Installation Flow |
 | --- | --- | --- |
-| **Track A: Official Store** | **App Store & TestFlight**<br>(`ai.voxnexus.openasr` Universal App record) | General iOS / iPadOS users install in one tap with zero sideloading setup. Includes opaque 24-bit RGB `1024x1024` `AppIcon`, `PrivacyInfo.xcprivacy`, and `ITSAppUsesNonExemptEncryption = false`. |
+| **Track A: Official TestFlight *(Recommended)*** | **[`Join TestFlight Public Beta`](https://testflight.apple.com/join/jUEGs7RE)**<br>(`ai.voxnexus.openasr` `v0.1.0 Build 2`) | General iOS / iPadOS users install in one tap via Apple TestFlight with zero Xcode or sideloading setup. Includes opaque 24-bit RGB `1024x1024` `AppIcon`, `PrivacyInfo.xcprivacy`, and `ITSAppUsesNonExemptEncryption = false`. |
 | **Track B: Open-Source Release** | **GitHub Releases**<br>`VoxNexus-OpenASR-v0.1.0-ios-unsigned.ipa` (`5.8 MB`, `SHA-256: 33ec3f2da731981e2cd7ae9bef710da961ece7d8ecbb85cb5ae242e857573a08`) | Developers, QA labs, and power users:<br>- **TrollStore**: Installs directly via its clean ad-hoc Mach-O signature.<br>- **AltStore / SideStore / Sideloadly / Feather**: Re-signs cleanly with any free or paid personal Apple ID.<br>- **Xcode Source Build**: Build & deploy directly via `./scripts/fetch-prebuilt-sdk.sh`. |
 
 ---
