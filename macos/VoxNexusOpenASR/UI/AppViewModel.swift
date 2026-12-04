@@ -52,7 +52,16 @@ struct E2ECaseReport: Codable {
     let decodeMs: Double
     let audioDurationSec: Double
     let rtf: Double
+    let asrMemAvgMb: Double
+    let asrMemPeakMb: Double
+    let uiShellMb: Double
     let physFootprintMb: Double
+    let asrCpuAvgPct: Double
+    let asrCpuPeakPct: Double
+    let sysCpuOtherPct: Double
+    let sysLogicalCores: Int
+    let sysMemUsedGb: Double
+    let sysMemTotalGb: Double
     let cpuPercent: Double
     let vadSegments: Int
     let licensePresent: Bool
@@ -134,9 +143,40 @@ final class AppViewModel: ObservableObject {
     @Published var threadCount: Int = 2 {
         didSet {
             if oldValue != threadCount {
+                guard !isRecordingMic && !isBusy else {
+                    threadCount = oldValue
+                    return
+                }
+                resetRunTelemetryForConfigChange()
                 Task { await preloadActiveModelIfAvailable(forceReload: true) }
             }
         }
+    }
+
+    var isConfigLocked: Bool {
+        isRecordingMic || isBusy
+    }
+
+    func selectThreadCount(_ count: Int) {
+        guard !isConfigLocked, count != threadCount else { return }
+        threadCount = count
+    }
+
+    private func resetRunTelemetryForConfigChange() {
+        telemetry.firstTokenMs = 0.0
+        telemetry.decodeMs = 0.0
+        telemetry.audioDurationSec = 0.0
+        telemetry.rtf = 0.0
+        telemetry.asrCpuCurrentPct = 0.0
+        telemetry.asrCpuAvgPct = 0.0
+        telemetry.asrCpuPeakPct = 0.0
+        telemetry.cpuPercent = 0.0
+        telemetry.asrMemAvgMb = 0.0
+        telemetry.asrMemPeakMb = 0.0
+        telemetry.hasRunStats = false
+        telemetry.vadSegments = 0
+        telemetry.vadActive = false
+        lastRunWasFile = false
     }
 
     @Published var zhStatus: ModelInstallStatus
@@ -154,6 +194,7 @@ final class AppViewModel: ObservableObject {
 
     @Published var telemetry = TelemetrySnapshot()
     @Published var lastRunSourceLabel: String = "Idle"
+    @Published var lastRunWasFile: Bool = false
 
     // Sheets & Unified File Importer
     @Published var showModelManagerSheet: Bool = false
@@ -168,6 +209,12 @@ final class AppViewModel: ObservableObject {
     private var liveMicContinuation: AsyncStream<[Float]>.Continuation?
     private var liveMicConsumerTask: Task<Void, Never>?
     private var didRunStartupHook = false
+    private var sysTelemetryTimer: Timer?
+    private var prevHostBusyTicks: UInt64 = 0
+    private var prevHostTotalTicks: UInt64 = 0
+    private var prevMonotonicNs: UInt64 = 0
+    private var prevProcCpuNs: UInt64 = 0
+    private var latestSysCpuOtherPct: Double = 0.0
     #if os(macOS)
     private var activeOpenPanel: NSOpenPanel?
     #endif
@@ -175,8 +222,18 @@ final class AppViewModel: ObservableObject {
     init() {
         self.zhStatus = ModelRepository.shared.status(for: .zh)
         self.enStatus = ModelRepository.shared.status(for: .en)
-        self.telemetry.physFootprintMb = vn_mach_phys_footprint_mb()
-        self.telemetry.cpuPercent = vn_mach_process_cpu_percent()
+        let initPhys = vn_mach_phys_footprint_mb()
+        self.telemetry.physFootprintMb = initPhys
+        self.telemetry.uiShellMb = initPhys
+        self.telemetry.sysLogicalCores = Int(vn_sys_logical_cores())
+        var usedGb: Double = 0.0
+        var totalGb: Double = 0.0
+        vn_mach_system_memory_gb(&usedGb, &totalGb)
+        self.telemetry.sysMemUsedGb = usedGb
+        self.telemetry.sysMemTotalGb = totalGb
+        vn_mach_host_cpu_ticks(&prevHostBusyTicks, &prevHostTotalTicks)
+        self.prevMonotonicNs = vn_monotonic_ns()
+        self.prevProcCpuNs = vn_mach_process_cpu_time_ns()
     }
 
     var activeModelStatus: ModelInstallStatus {
@@ -187,13 +244,94 @@ final class AppViewModel: ObservableObject {
         guard !didRunStartupHook else { return }
         didRunStartupHook = true
         refreshModelStatuses()
+        startSystemTelemetryMonitor()
 
         Task {
             if await runAutomationIfRequested() {
                 return
             }
+            // Allow initial Metal/SwiftUI window frame buffers to settle before recording UI shell baseline.
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            await bridge.recordUiBaselineIfUnloaded(vn_mach_phys_footprint_mb())
             await preloadActiveModelIfAvailable(forceReload: false)
+            await refreshTelemetryMemoryNow()
         }
+    }
+
+    private func startSystemTelemetryMonitor() {
+        sysTelemetryTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.pollSystemTelemetryTick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sysTelemetryTimer = timer
+    }
+
+    private func pollSystemTelemetryTick() async {
+        let nCores = Double(max(1, Int(vn_sys_logical_cores())))
+        var hb: UInt64 = 0
+        var ht: UInt64 = 0
+        vn_mach_host_cpu_ticks(&hb, &ht)
+        let nowW = vn_monotonic_ns()
+        let nowP = vn_mach_process_cpu_time_ns()
+
+        var procAllPct = 0.0
+        if nowW > prevMonotonicNs {
+            let dtW = Double(nowW - prevMonotonicNs)
+            let dtP = Double(nowP >= prevProcCpuNs ? (nowP - prevProcCpuNs) : 0)
+            procAllPct = min(100.0, max(0.0, (dtP / (dtW * nCores)) * 100.0))
+        }
+        if ht > prevHostTotalTicks {
+            let db = Double(hb >= prevHostBusyTicks ? (hb - prevHostBusyTicks) : 0)
+            let dt = Double(ht - prevHostTotalTicks)
+            let hostTotalPct = min(100.0, max(0.0, (db / dt) * 100.0))
+            latestSysCpuOtherPct = max(0.0, hostTotalPct - procAllPct)
+        }
+        prevHostBusyTicks = hb
+        prevHostTotalTicks = ht
+        prevMonotonicNs = nowW
+        prevProcCpuNs = nowP
+
+        let mem = await bridge.currentMemoryBreakdown()
+        var usedGb: Double = 0.0
+        var totalGb: Double = 0.0
+        vn_mach_system_memory_gb(&usedGb, &totalGb)
+
+        telemetry.sysLogicalCores = Int(nCores)
+        telemetry.sysCpuOtherPct = latestSysCpuOtherPct
+        telemetry.sysMemUsedGb = max(0.0, usedGb - mem.asrMb / 1024.0)
+        telemetry.sysMemTotalGb = totalGb
+        telemetry.asrMemCurrentMb = mem.asrMb
+        telemetry.uiShellMb = mem.uiShellMb
+        telemetry.physFootprintMb = mem.totalPhysMb
+
+        if !isRecordingMic && !isBusy {
+            telemetry.asrCpuCurrentPct = 0.0
+        }
+    }
+
+    private func refreshTelemetryMemoryNow() async {
+        let mem = await bridge.currentMemoryBreakdown()
+        var usedGb: Double = 0.0
+        var totalGb: Double = 0.0
+        vn_mach_system_memory_gb(&usedGb, &totalGb)
+        telemetry.asrMemCurrentMb = mem.asrMb
+        telemetry.uiShellMb = mem.uiShellMb
+        telemetry.physFootprintMb = mem.totalPhysMb
+        telemetry.sysMemUsedGb = max(0.0, usedGb - mem.asrMb / 1024.0)
+        telemetry.sysMemTotalGb = totalGb
+    }
+
+    private func applyIncomingTelemetry(_ incoming: TelemetrySnapshot) {
+        var merged = incoming
+        if merged.sysCpuOtherPct <= 0.0 && latestSysCpuOtherPct > 0.0 {
+            merged.sysCpuOtherPct = latestSysCpuOtherPct
+        } else if merged.sysCpuOtherPct > 0.0 {
+            latestSysCpuOtherPct = merged.sysCpuOtherPct
+        }
+        telemetry = merged
     }
 
     func refreshModelStatuses() {
@@ -207,6 +345,7 @@ final class AppViewModel: ObservableObject {
             stopLiveMicrophone()
         }
         errorMessage = nil
+        resetRunTelemetryForConfigChange()
         refreshModelStatuses()
         Task {
             await preloadActiveModelIfAvailable(forceReload: false)
@@ -228,7 +367,7 @@ final class AppViewModel: ObservableObject {
                 forceReload: forceReload
             )
             telemetry.coldLoadMs = loadMs
-            telemetry.physFootprintMb = vn_mach_phys_footprint_mb()
+            await refreshTelemetryMemoryNow()
             statusBanner = String(format: "Loaded %@ (%dT) in %.1f ms.", selectedLanguage.fullModelId, threadCount, loadMs)
         } catch {
             errorMessage = error.localizedDescription
@@ -523,7 +662,8 @@ final class AppViewModel: ObservableObject {
                                 self.transcriptText = step.transcript
                             }
                             if transcriptChanged || chunkCounter % 4 == 0 {
-                                self.telemetry = step.telemetry
+                                self.lastRunWasFile = false
+                                self.applyIncomingTelemetry(step.telemetry)
                                 if inputMetrics.isMutedOrZero {
                                     self.statusBanner = String(
                                         format: "Listening on Live Microphone (%.1f s captured · input appears muted) ...",
@@ -581,7 +721,9 @@ final class AppViewModel: ObservableObject {
             await consumerTask?.value
             let done = await bridge.finishLiveStream()
             transcriptText = done.transcript
-            telemetry = done.telemetry
+            lastRunWasFile = false
+            applyIncomingTelemetry(done.telemetry)
+            telemetry.asrCpuCurrentPct = 0.0
             statusBanner = String(
                 format: "Microphone stopped (%.2f s audio, RTF %.4f).",
                 done.telemetry.audioDurationSec,
@@ -652,12 +794,15 @@ final class AppViewModel: ObservableObject {
             ) { partial, snap in
                 Task { @MainActor in
                     self.transcriptText = partial
-                    self.telemetry = snap
+                    self.lastRunWasFile = true
+                    self.applyIncomingTelemetry(snap)
                 }
             }
 
             transcriptText = outcome.transcript
-            telemetry = outcome.telemetry
+            lastRunWasFile = true
+            applyIncomingTelemetry(outcome.telemetry)
+            telemetry.asrCpuCurrentPct = 0.0
             statusBanner = String(
                 format: "Streaming complete · %@ · RTF %.4f · TTFT %.1f ms",
                 sourceLabel,
@@ -707,7 +852,9 @@ final class AppViewModel: ObservableObject {
 
             let outcome = try await bridge.transcribeOfflineWav(fileURL: url, language: selectedLanguage)
             transcriptText = outcome.transcript
-            telemetry = outcome.telemetry
+            lastRunWasFile = true
+            applyIncomingTelemetry(outcome.telemetry)
+            telemetry.asrCpuCurrentPct = 0.0
             statusBanner = String(
                 format: "Offline complete · %@ · RTF %.4f · Decode %.1f ms",
                 sourceLabel,
@@ -1029,6 +1176,10 @@ final class AppViewModel: ObservableObject {
             self.threadCount = tVal
         }
 
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        await bridge.recordUiBaselineIfUnloaded(vn_mach_phys_footprint_mb())
+        await pollSystemTelemetryTick()
+
         do {
             if let zPath = zipZh {
                 _ = try repo.importZipArchive(from: URL(fileURLWithPath: zPath), for: .zh, securityScoped: false)
@@ -1137,7 +1288,16 @@ final class AppViewModel: ObservableObject {
                     decodeMs: out.telemetry.decodeMs,
                     audioDurationSec: out.telemetry.audioDurationSec,
                     rtf: out.telemetry.rtf,
+                    asrMemAvgMb: out.telemetry.asrMemAvgMb,
+                    asrMemPeakMb: out.telemetry.asrMemPeakMb,
+                    uiShellMb: out.telemetry.uiShellMb,
                     physFootprintMb: out.telemetry.physFootprintMb,
+                    asrCpuAvgPct: out.telemetry.asrCpuAvgPct,
+                    asrCpuPeakPct: out.telemetry.asrCpuPeakPct,
+                    sysCpuOtherPct: out.telemetry.sysCpuOtherPct,
+                    sysLogicalCores: out.telemetry.sysLogicalCores,
+                    sysMemUsedGb: out.telemetry.sysMemUsedGb,
+                    sysMemTotalGb: out.telemetry.sysMemTotalGb,
                     cpuPercent: out.telemetry.cpuPercent,
                     vadSegments: out.telemetry.vadSegments,
                     licensePresent: st.hasLicense,
@@ -1155,7 +1315,16 @@ final class AppViewModel: ObservableObject {
                     decodeMs: 0,
                     audioDurationSec: 0,
                     rtf: 0,
+                    asrMemAvgMb: 0,
+                    asrMemPeakMb: 0,
+                    uiShellMb: 0,
                     physFootprintMb: vn_mach_phys_footprint_mb(),
+                    asrCpuAvgPct: 0,
+                    asrCpuPeakPct: 0,
+                    sysCpuOtherPct: 0,
+                    sysLogicalCores: Int(vn_sys_logical_cores()),
+                    sysMemUsedGb: 0,
+                    sysMemTotalGb: 0,
                     cpuPercent: 0,
                     vadSegments: 0,
                     licensePresent: st.hasLicense,

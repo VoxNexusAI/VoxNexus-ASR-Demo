@@ -296,6 +296,8 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(isSelected ? BrandPalette.textPrimary : BrandPalette.textSecondary)
+                    .disabled(vm.isConfigLocked)
+                    .opacity(vm.isConfigLocked ? 0.52 : 1.0)
                 }
             }
 
@@ -325,20 +327,29 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(active ? BrandPalette.accentCyan : BrandPalette.textSecondary)
+                        .disabled(vm.isConfigLocked)
+                        .opacity(vm.isConfigLocked ? 0.52 : 1.0)
                     }
                 }
                 .frame(maxWidth: .infinity)
 
                 HStack(spacing: 4) {
                     if !isCompact {
-                        Text("CPU:")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(BrandPalette.textSecondary)
+                        HStack(spacing: 3) {
+                            if vm.isConfigLocked {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(BrandPalette.warnAmber)
+                            }
+                            Text("CPU:")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(BrandPalette.textSecondary)
+                        }
                     }
                     ForEach([1, 2, 4], id: \.self) { t in
                         let active = vm.threadCount == t
                         Button {
-                            vm.threadCount = t
+                            vm.selectThreadCount(t)
                         } label: {
                             Text("\(t)T")
                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
@@ -355,6 +366,11 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(active ? BrandPalette.textPrimary : BrandPalette.textSecondary)
+                        .disabled(vm.isConfigLocked)
+                        .opacity(vm.isConfigLocked ? 0.42 : 1.0)
+                        #if os(macOS)
+                        .help(vm.isConfigLocked ? "Stop recording or wait for transcription to complete before changing CPU threads." : "Run ASR engine with \(t) CPU thread\(t > 1 ? "s" : "")")
+                        #endif
                     }
                 }
             }
@@ -518,86 +534,119 @@ struct ContentView: View {
         let gridItems = Array(repeating: GridItem(.flexible(), spacing: 10), count: columns)
         let latencyTitle = vm.selectedMode == .streaming ? "FIRST TOKEN (TTFT)" : "DECODE LATENCY"
         let latencyVal = vm.selectedMode == .streaming ? vm.telemetry.firstTokenMs : vm.telemetry.decodeMs
-        let latencySub = vm.selectedMode == .streaming ? "Streaming Response" : "VAD + Segment Decode"
 
-        return VStack(spacing: 8) {
-            LazyVGrid(columns: gridItems, spacing: 10) {
-                metricCard(
-                    title: "RTF",
-                    value: String(format: "%.4f", vm.telemetry.rtf),
-                    subtitle: "compute / audio",
-                    accent: BrandPalette.accentCyan
-                )
-                metricCard(
-                    title: latencyTitle,
-                    value: String(format: "%.1f ms", latencyVal),
-                    subtitle: latencySub,
-                    accent: BrandPalette.accentBlue
-                )
-                metricCard(
-                    title: "MEMORY (PHYS)",
-                    value: String(format: "%.1f MB", vm.telemetry.physFootprintMb),
-                    subtitle: "Mach phys_footprint",
-                    accent: BrandPalette.okGreen
-                )
-                metricCard(
-                    title: "CPU LOAD",
-                    value: String(format: "%.1f %%", vm.telemetry.cpuPercent),
-                    subtitle: "\(vm.threadCount)-Thread Engine",
-                    accent: BrandPalette.accentViolet
-                )
-            }
+        let speedBadge: String? = vm.telemetry.rtf > 0.0001
+            ? String(format: "%.1fx RT", 1.0 / vm.telemetry.rtf)
+            : nil
+        let rtfPrimaryDetail = vm.telemetry.decodeMs > 0.0
+            ? String(format: "Compute %.1f ms / %.1f s", vm.telemetry.decodeMs, vm.telemetry.audioDurationSec)
+            : "ASR Compute / Audio"
+        let rtfBaselineDetail = String(format: "Cold Load: %.1f ms", vm.telemetry.coldLoadMs)
 
-            if columns <= 2 {
-                VStack(spacing: 4) {
-                    HStack {
-                        Text(String(format: "Cold Load: %.1f ms", vm.telemetry.coldLoadMs))
-                        Spacer()
-                        Text(String(format: "Audio: %.2f s", vm.telemetry.audioDurationSec))
-                    }
-                    HStack {
-                        Text(String(format: "Compute: %.1f ms", vm.telemetry.decodeMs))
-                        Spacer()
-                        Text("Silero VAD: \(vm.telemetry.vadSegments) seg")
-                            .foregroundStyle(BrandPalette.accentCyan)
-                    }
-                }
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(BrandPalette.textSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(BrandPalette.cardBg, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandPalette.cardBorder.opacity(0.7), lineWidth: 1))
-            } else {
-                HStack(spacing: 12) {
-                    Text(String(format: "Cold Load: %.1f ms", vm.telemetry.coldLoadMs))
-                    Text("·")
-                    Text(String(format: "Audio: %.2f s", vm.telemetry.audioDurationSec))
-                    Text("·")
-                    Text(String(format: "Compute: %.1f ms", vm.telemetry.decodeMs))
-                    Spacer()
-                    Text("Silero VAD: \(vm.telemetry.vadSegments) seg")
-                        .foregroundStyle(BrandPalette.accentCyan)
-                }
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(BrandPalette.textSecondary)
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(BrandPalette.cardBg, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandPalette.cardBorder.opacity(0.7), lineWidth: 1))
-            }
+        let latencyBadge: String? = vm.selectedMode == .streaming ? "60ms" : "VAD"
+        let latencyPrimaryDetail = vm.selectedMode == .streaming
+            ? String(format: "Total Compute: %.1f ms", vm.telemetry.decodeMs)
+            : "VAD + Segment Decode"
+        let latencyBaselineDetail = "Silero VAD: \(vm.telemetry.vadSegments) seg"
+
+        // Memory card (ASR-isolated vs System RAM)
+        let memBadge: String = vm.isRecordingMic
+            ? "LIVE"
+            : (vm.telemetry.hasRunStats ? (vm.lastRunWasFile ? "FILE AVG" : "MIC") : "IDLE")
+        let memHeadlineVal: Double = (vm.telemetry.hasRunStats && vm.lastRunWasFile && !vm.isRecordingMic)
+            ? vm.telemetry.asrMemAvgMb
+            : vm.telemetry.asrMemCurrentMb
+        let memPrimaryDetail: String = vm.telemetry.hasRunStats
+            ? String(format: "ASR Avg %.1f · Peak %.1f MB", vm.telemetry.asrMemAvgMb, vm.telemetry.asrMemPeakMb)
+            : (vm.telemetry.asrMemCurrentMb > 0.1
+                ? "ASR Model Resident (Idle)"
+                : (vm.activeModelStatus.isInstalled ? "ASR Standby (Loading...)" : "No ASR Model Installed"))
+        let sysMemPct: Double = vm.telemetry.sysMemTotalGb > 0.0
+            ? (vm.telemetry.sysMemUsedGb * 100.0 / vm.telemetry.sysMemTotalGb)
+            : 0.0
+        let memSystemDetail = String(
+            format: "Sys %.1f/%.0f GB (%.0f%%) · UI %.0fM",
+            vm.telemetry.sysMemUsedGb,
+            vm.telemetry.sysMemTotalGb,
+            sysMemPct,
+            vm.telemetry.uiShellMb
+        )
+
+        // CPU card (ASR-isolated vs System Other CPU, both normalized to 0-100% of machine)
+        let cpuBadge: String = vm.isRecordingMic
+            ? "LIVE \(vm.threadCount)T"
+            : (vm.telemetry.hasRunStats && vm.lastRunWasFile ? "AVG \(vm.threadCount)T" : "\(vm.threadCount)T")
+        let cpuHeadlineVal: Double = vm.isRecordingMic
+            ? vm.telemetry.asrCpuCurrentPct
+            : (vm.telemetry.hasRunStats && vm.lastRunWasFile ? vm.telemetry.asrCpuAvgPct : vm.telemetry.asrCpuCurrentPct)
+        let cpuPrimaryDetail: String = vm.telemetry.hasRunStats
+            ? String(format: "ASR Avg %.1f%% · Peak %.1f%%", vm.telemetry.asrCpuAvgPct, vm.telemetry.asrCpuPeakPct)
+            : "ASR Idle (\(vm.threadCount)-Thread Engine)"
+        let cpuSystemDetail = String(
+            format: "Sys Other %.1f%% · %d-Core",
+            vm.telemetry.sysCpuOtherPct,
+            max(1, vm.telemetry.sysLogicalCores)
+        )
+
+        return LazyVGrid(columns: gridItems, spacing: 10) {
+            metricCard(
+                title: "RTF",
+                badge: speedBadge,
+                value: String(format: "%.4f", vm.telemetry.rtf),
+                primaryDetail: rtfPrimaryDetail,
+                systemDetail: rtfBaselineDetail,
+                accent: BrandPalette.accentCyan
+            )
+            metricCard(
+                title: latencyTitle,
+                badge: latencyBadge,
+                value: String(format: "%.1f ms", latencyVal),
+                primaryDetail: latencyPrimaryDetail,
+                systemDetail: latencyBaselineDetail,
+                accent: BrandPalette.accentBlue
+            )
+            metricCard(
+                title: "ASR MEMORY",
+                badge: memBadge,
+                value: String(format: "%.1f MB", memHeadlineVal),
+                primaryDetail: memPrimaryDetail,
+                systemDetail: memSystemDetail,
+                accent: BrandPalette.okGreen
+            )
+            metricCard(
+                title: "ASR CPU LOAD",
+                badge: cpuBadge,
+                value: String(format: "%.1f %%", cpuHeadlineVal),
+                primaryDetail: cpuPrimaryDetail,
+                systemDetail: cpuSystemDetail,
+                accent: BrandPalette.accentViolet
+            )
         }
     }
 
-    private func metricCard(title: String, value: String, subtitle: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
+    private func metricCard(
+        title: String,
+        badge: String?,
+        value: String,
+        primaryDetail: String,
+        systemDetail: String,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
                 Text(title)
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(BrandPalette.textSecondary)
                     .lineLimit(1)
-                Spacer()
+                Spacer(minLength: 4)
+                if let badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accent.opacity(0.14), in: Capsule())
+                }
                 Circle()
                     .fill(accent)
                     .frame(width: 6, height: 6)
@@ -607,10 +656,20 @@ struct ContentView: View {
                 .foregroundStyle(BrandPalette.textPrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-            Text(subtitle)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(BrandPalette.textSecondary.opacity(0.85))
+            Text(primaryDetail)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(accent.opacity(0.95))
                 .lineLimit(1)
+                .minimumScaleFactor(0.80)
+            Rectangle()
+                .fill(BrandPalette.cardBorder.opacity(0.65))
+                .frame(height: 1)
+                .padding(.vertical, 1)
+            Text(systemDetail)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(BrandPalette.textSecondary.opacity(0.88))
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
