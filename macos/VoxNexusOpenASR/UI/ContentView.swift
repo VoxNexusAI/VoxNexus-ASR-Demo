@@ -214,6 +214,8 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(BrandPalette.textPrimary)
+                .disabled(vm.isConfigLocked || vm.isDownloadingModel)
+                .opacity((vm.isConfigLocked || vm.isDownloadingModel) ? 0.52 : 1.0)
 
                 Button {
                     vm.showLegalSheet = true
@@ -302,8 +304,8 @@ struct ContentView: View {
             }
 
             // Mode + Threads row
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
+            HStack(spacing: isCompact ? 6 : 8) {
+                HStack(spacing: isCompact ? 5 : 6) {
                     ForEach(AsrMode.allCases) { mode in
                         let active = vm.selectedMode == mode
                         let modeLabel = (isCompact && mode == .streaming) ? "Stream (60ms)" : mode.title
@@ -311,9 +313,9 @@ struct ContentView: View {
                             vm.selectedMode = mode
                         } label: {
                             Text(modeLabel)
-                                .font(.system(size: isCompact ? 12 : 12.5, weight: .semibold))
+                                .font(.system(size: isCompact ? 11.5 : 12.5, weight: .semibold))
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                                .minimumScaleFactor(0.82)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 7)
                                 .background(
@@ -333,18 +335,18 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity)
 
-                HStack(spacing: 4) {
-                    if !isCompact {
-                        HStack(spacing: 3) {
-                            if vm.isConfigLocked {
-                                Image(systemName: "lock.fill")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(BrandPalette.warnAmber)
-                            }
-                            Text("CPU:")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(BrandPalette.textSecondary)
+                HStack(spacing: isCompact ? 3.5 : 4) {
+                    HStack(spacing: 2.5) {
+                        if vm.isConfigLocked {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: isCompact ? 9 : 9.5, weight: .bold))
+                                .foregroundStyle(BrandPalette.warnAmber)
                         }
+                        Text("CPU:")
+                            .font(.system(size: isCompact ? 10.5 : 11, weight: .medium))
+                            .foregroundStyle(BrandPalette.textSecondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     ForEach([1, 2, 4], id: \.self) { t in
                         let active = vm.threadCount == t
@@ -352,8 +354,8 @@ struct ContentView: View {
                             vm.selectThreadCount(t)
                         } label: {
                             Text("\(t)T")
-                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, isCompact ? 7 : 9)
+                                .font(.system(size: isCompact ? 11 : 11.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, isCompact ? 6.5 : 9)
                                 .padding(.vertical, 6)
                                 .background(
                                     active ? BrandPalette.accentBlue.opacity(0.30) : BrandPalette.cardElevated,
@@ -485,16 +487,23 @@ struct ContentView: View {
     }
 
     private var offlineSampleButton: some View {
-        Button {
+        #if os(macOS)
+        let sampleTitle = "Transcribe Sample (4.0s)"
+        #else
+        let sampleTitle = "Run Sample (4.0s)"
+        #endif
+        return Button {
             vm.runBuiltInSampleOffline()
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Image(systemName: "bolt.horizontal.fill")
-                    .font(.system(size: 13.5, weight: .bold))
-                Text("Transcribe Sample (4.0s)")
                     .font(.system(size: 13, weight: .bold))
+                Text(sampleTitle)
+                    .font(.system(size: 12.5, weight: .bold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
             }
+            .padding(.horizontal, 8)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .background(
@@ -517,7 +526,9 @@ struct ContentView: View {
                 Text("Select WAV File...")
                     .font(.system(size: 12.5, weight: .semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.84)
             }
+            .padding(.horizontal, 8)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 9))
@@ -633,17 +644,20 @@ struct ContentView: View {
         accent: Color
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 Text(title)
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(BrandPalette.textSecondary)
                     .lineLimit(1)
-                Spacer(minLength: 4)
+                    .minimumScaleFactor(0.74)
+                Spacer(minLength: 3)
                 if let badge, !badge.isEmpty {
                     Text(badge)
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(accent)
-                        .padding(.horizontal, 6)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 2)
                         .background(accent.opacity(0.14), in: Capsule())
                 }
@@ -660,7 +674,7 @@ struct ContentView: View {
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(accent.opacity(0.95))
                 .lineLimit(1)
-                .minimumScaleFactor(0.80)
+                .minimumScaleFactor(0.70)
             Rectangle()
                 .fill(BrandPalette.cardBorder.opacity(0.65))
                 .frame(height: 1)
@@ -669,7 +683,7 @@ struct ContentView: View {
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(BrandPalette.textSecondary.opacity(0.88))
                 .lineLimit(1)
-                .minimumScaleFactor(0.78)
+                .minimumScaleFactor(0.68)
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)

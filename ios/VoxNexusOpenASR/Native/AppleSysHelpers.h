@@ -5,6 +5,7 @@
 #define APPLE_SYS_HELPERS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,6 +16,21 @@ double vn_mach_phys_footprint_mb(void);
 
 /// Returns instantaneous summed process CPU usage percentage across active Mach threads.
 double vn_mach_process_cpu_percent(void);
+
+/// Returns online logical CPU core count (>= 1).
+int vn_sys_logical_cores(void);
+
+/// Returns monotonic raw wall-clock timestamp in nanoseconds.
+uint64_t vn_monotonic_ns(void);
+
+/// Returns cumulative process CPU time (user + system) in nanoseconds via TASK_ABSOLUTETIME_INFO.
+uint64_t vn_mach_process_cpu_time_ns(void);
+
+/// Reads cumulative host-wide CPU busy ticks (user + system + nice) and total ticks across all cores.
+void vn_mach_host_cpu_ticks(uint64_t *busy_ticks, uint64_t *total_ticks);
+
+/// Reads system-wide RAM usage and total physical RAM in GiB (Activity Monitor formula).
+void vn_mach_system_memory_gb(double *used_gb, double *total_gb);
 
 /// Extracts regular files from a standard .zip archive into dest_dir using zlib Central Directory parsing.
 /// Rejects path traversal ("..") and skips __MACOSX / AppleDouble metadata entries.

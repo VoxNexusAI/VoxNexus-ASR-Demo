@@ -6,6 +6,11 @@
 # (arm64-v8a and armeabi-v7a) into third_party/VoxNexus-sherpa-mnn/.
 # Note: CMake SHARED IMPORTED targets in app/src/main/cpp/CMakeLists.txt
 # automatically package libMNN.so and libsherpa-mnn-c-api.so into the APK.
+#
+# Environment overrides:
+#   LOCAL_RELEASE_DIR           Optional local directory containing release .tar.gz files
+#   VOXNEXUS_SHERPA_MNN_VERSION Release tag (default: v0.1.0)
+#   VOXNEXUS_RELEASE_BASE_URL   Base download URL when LOCAL_RELEASE_DIR is unset
 
 set -euo pipefail
 
@@ -22,12 +27,17 @@ for ABI in arm64-v8a armeabi-v7a; do
 
     if [[ ! -d "${ABI_DIR}/lib" ]] || ! compgen -G "${ABI_DIR}/lib/lib*" > /dev/null; then
         TARBALL="VoxNexus-sherpa-mnn-${VERSION}-android-${ABI}.tar.gz"
-        URL="${BASE_URL}/${TARBALL}"
         TMP_TAR="${DEST_ROOT}/${TARBALL}"
         TMP_EXTRACT="${DEST_ROOT}/.extract_${ABI}"
 
-        echo "[fetch-prebuilt-sdk] Downloading ${URL} ..."
-        curl -fL --retry 3 -o "${TMP_TAR}" "${URL}"
+        if [[ -n "${LOCAL_RELEASE_DIR:-}" && -f "${LOCAL_RELEASE_DIR}/${TARBALL}" ]]; then
+            echo "[fetch-prebuilt-sdk] Using local release archive: ${LOCAL_RELEASE_DIR}/${TARBALL}"
+            cp "${LOCAL_RELEASE_DIR}/${TARBALL}" "${TMP_TAR}"
+        else
+            URL="${BASE_URL}/${TARBALL}"
+            echo "[fetch-prebuilt-sdk] Downloading ${URL} ..."
+            curl -fL --retry 3 -o "${TMP_TAR}" "${URL}"
+        fi
 
         rm -rf "${TMP_EXTRACT}" "${ABI_DIR}"
         mkdir -p "${TMP_EXTRACT}"

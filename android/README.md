@@ -44,7 +44,7 @@
 
 ## 1. Overview & Key Features
 
-**`VoxNexus-ASR-Android`** (`ai.voxnexus.asr.demo`) demonstrates how to ship real-time streaming and offline speech recognition in a compact **`6.76 MB`** universal Android APK using the `VoxNexus-sherpa-mnn` C API with zero external UI framework bloat.
+**`VoxNexus-ASR-Android`** (`ai.voxnexus.asr.demo`) demonstrates how to ship real-time streaming and offline speech recognition in a compact **`6.78 MB`** universal Android APK using the `VoxNexus-sherpa-mnn` C API with zero external UI framework bloat.
 
 ### Key Highlights
 
@@ -52,11 +52,12 @@
    Neither the Git repository nor the release APK bundles `VoxNexus-ASR-zh` or `VoxNexus-ASR-en` weights. Users can load models via **1-file mobile browser `.zip` import (no token required)**, **in-app `HF_TOKEN` auto-extract download**, **Android SAF folder / multi-select loose files import** (automatically normalizing browser duplicate filenames like `encoder (1).mnn`), or **`adb push` directory scan**, preserving companion `LICENSE` and `NOTICE` files automatically.
 2. **Universal 64-Bit & 32-Bit Edge Coverage (Android 15+ 16 KB Page-Aligned)**  
    Packages both `arm64-v8a` and `armeabi-v7a` native libraries built with `-Wl,-z,max-page-size=16384` for Android 15/16 16 KB page compatibility while running smoothly on 28nm 2 GB RAM 32-bit Android 12 Go entry-level devices.
-3. **Dual Transcription Modes Powered by One Shared Model + Bundled `Silero VAD` (MIT)**
-   - **Live Streaming Mic**: Low-latency `16 kHz` `AudioRecord` capture + real-time `Silero VAD` voice activity endpointing + `60 ms` streaming transducer decoding (plus 1-tap simulated streaming playback of built-in `4.0 s` test samples).
+3. **Dual Transcription Modes + Configurable `1T / 2T / 4T` Engine Threads (Locked During Active Runs)**
+   - **Live Streaming Mic**: Low-latency `16 kHz` `AudioRecord` capture + real-time `Silero VAD` voice activity endpointing + `60 ms` streaming transducer decoding (plus 1-tap streaming of built-in `4.0 s` samples or custom `.wav` files).
    - **Offline Audio File**: Reuses the **exact same `.mnn` model directory** to transcribe built-in `4.0 s` Chinese/English samples in one tap or any `.wav` file picked via Android SAF (`Silero VAD` speech segmentation + whole-segment decoding).
-4. **4-Metric Real-Time Hardware Telemetry HUD**  
-   Continuously displays **RTF** (`compute_ms / audio_ms`), **Latency** (first-token streaming latency TTFT or whole-segment offline latency in `ms`), **Memory** (process `PSS` in `MB` via `Debug.getPss()`), and **CPU** (normalized process CPU `%` read from `/proc/self/stat`).
+   - **Active-Run Configuration Lock**: Locks thread (`1T / 2T / 4T`), language (`ZH / EN`), and mode (`Streaming / Offline`) controls during active microphone capture or file decoding, and resets single-run telemetry cleanly whenever configuration changes while idle.
+4. **Isolated ASR (`Avg` & `Peak`) vs. System Load 4-Card Telemetry HUD**  
+   Separates pure **ASR Engine + Model** footprint (`ASR Avg · Peak MB` excluding the Android UI shell baseline) and **1-ns JNI `CLOCK_PROCESS_CPUTIME_ID` ASR CPU Load** (`0–100%` normalized across logical SoC cores, `Avg` & `5 ms`-window `Peak`) above each card's divider from foreground-only **System RAM** (`ActivityManager.MemoryInfo`) and **System CPU** (`/proc/stat` or `cpufreq` clock utilization) below the divider.
 5. **100% Offline On-Device Privacy**  
    Once weights are imported locally, the app operates completely offline in Airplane Mode — zero audio waveforms or transcripts ever leave the device (see [`PRIVACY.md`](PRIVACY.md)).
 
@@ -83,12 +84,12 @@
 
 ### Step 2 — Running Live Streaming (`60 ms`) & Offline Speech Recognition
 
-Once the status pill switches to **`Loaded`**, toggle between **`Chinese (VoxNexus-ASR-zh)`** and **`English (VoxNexus-ASR-en)`**, and tap **`Start Live Mic`**, **`Stream 4s Sample`** (`60 ms` real-time chunks + `Silero VAD`), or switch to **`Offline Audio File`** (`Transcribe 4s Sample` / `Pick Local WAV`). The 4-metric hardware telemetry HUD reports:
+Once the status pill switches to **`Ready`**, select **`1T` / `2T` / `4T`** CPU threads, toggle between **`Chinese (ZH-28M)`** and **`English (EN-24M)`**, and tap **`Start Live Mic`**, **`Sample (4.0s)`** / **`Stream WAV...`** (`60 ms` chunks + `Silero VAD`), or switch to **`Offline File`** (`Transcribe Sample (4.0s)` / `Select WAV...`). The 4-card hardware telemetry HUD reports:
 
-- **`RTF` (Real-Time Factor)**: `compute_ms / audio_ms` (`< 1.0` confirms faster-than-real-time on-device execution).
-- **`Latency` (`TTFT` / Offline Decode)**: Milliseconds from speech onset to the first streaming hypothesis (`First-token latency (TTFT)`), or total VAD + segment decode latency in offline file mode.
-- **`Memory (Process PSS)`**: Physical memory footprint in `MB` reported by Android `Debug.getPss()`.
-- **`CPU Usage`**: Normalized process CPU utilization `%` sampled directly from `/proc/self/stat` across active SoC cores.
+- **`RTF`**: `compute_ms / audio_ms` with speed multiplier badge (`15.3x RT`) above the divider and `Cold Load` latency below.
+- **`FIRST TOKEN` / `DECODE LATENCY`**: Streaming `60 ms` TTFT (`Total Compute` detail) or Offline `VAD + Segment Decode` latency above the divider and `Silero VAD` segment count below.
+- **`ASR MEMORY`**: Pure ASR Engine + Model footprint (`ASR Avg · Peak MB`, `0.0 MB` when unloaded) above the divider, separated from `Sys x.x/x GB (xx%) · UI xxM` below.
+- **`ASR CPU LOAD`**: Isolated ASR CPU utilization (`0–100%` across logical cores via 1-ns JNI `CLOCK_PROCESS_CPUTIME_ID`, `ASR Avg · Peak %`) above the divider, separated from System CPU (`/proc/stat`, `cpufreq`, or `OS Isolated`) below.
 
 <table>
   <tr>
@@ -163,7 +164,7 @@ flowchart TD
 
 | Component | Upstream Repository / Asset | Version | Size & SHA-256 Digest | Integration Path in Android Project | License |
 | --- | --- | :---: | --- | --- | --- |
-| **1. Android Client (This Directory)** | [`VoxNexusAI/VoxNexus-ASR-Demo`](https://github.com/VoxNexusAI/VoxNexus-ASR-Demo) (`android/`) | `v0.1.0` | `VoxNexus-ASR-Android-v0.1.0.apk` (`6.76 MiB`)<br>`SHA-256: 982ec793d5a557bf...` | `app/` (`compileSdk 35`, `minSdk 24`, Java 11 + C++17 JNI) | Apache-2.0 |
+| **1. Android Client (This Directory)** | [`VoxNexusAI/VoxNexus-ASR-Demo`](https://github.com/VoxNexusAI/VoxNexus-ASR-Demo) (`android/`) | `v0.1.0` | `VoxNexus-ASR-Android-v0.1.0.apk` (`6.78 MiB`)<br>`SHA-256: 999d9637a3badb5b...` | `app/` (`compileSdk 35`, `minSdk 24`, Java 11 + C++17 JNI) | Apache-2.0 |
 | **2. Android `arm64-v8a` SDK** | [`VoxNexusAI/VoxNexus-sherpa-mnn`](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn) | `v0.1.0` | `VoxNexus-sherpa-mnn-v0.1.0-android-arm64-v8a.tar.gz` (`7.72 MB`) | Staged at `third_party/VoxNexus-sherpa-mnn/arm64-v8a/` via `./scripts/fetch-prebuilt-sdk.sh` | Apache-2.0 |
 | **3. Android `armeabi-v7a` SDK** | [`VoxNexusAI/VoxNexus-sherpa-mnn`](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn) | `v0.1.0` | `VoxNexus-sherpa-mnn-v0.1.0-android-armeabi-v7a.tar.gz` (`7.01 MB`) | Staged at `third_party/VoxNexus-sherpa-mnn/armeabi-v7a/` via `./scripts/fetch-prebuilt-sdk.sh` | Apache-2.0 |
 | **4. Bundled Voice Activity Detector** | `Silero VAD` | MIT | `silero_vad.mnn` (bundled in APK) | `app/src/main/assets/vad/silero_vad.mnn` (unpacked automatically on first launch) | MIT |
@@ -301,9 +302,9 @@ To embed `VoxNexus-sherpa-mnn` in your own Android app, reuse `app/src/main/cpp/
 
 | Verification Property | Official `v0.1.0` Value |
 | --- | --- |
-| **Release APK Artifact** | `VoxNexus-ASR-Android-v0.1.0.apk` (`6.76 MB` / `7,087,754 bytes`, Universal `arm64-v8a` + `armeabi-v7a`) |
-| **APK File `SHA-256`** | `982ec793d5a557bf1b6b19d5c1d860bf59280d9ee630bba721c8fbcc3979dd6e` |
-| **Signature Schemes & Subject** | APK Signature Scheme **v1 + v2 + v3** (`RSA 4096-bit`) · `CN=VoxNexus Open Source, OU=Speech AI, O=VoxNexus, C=SG` |
+| **Release APK Artifact** | `VoxNexus-ASR-Android-v0.1.0.apk` (`6.78 MB` / `7,112,131 bytes`, Universal `arm64-v8a` + `armeabi-v7a`) |
+| **APK File `SHA-256`** | `999d9637a3badb5bb49c596372fdde45759a518e9ee9af72f520a1c181a543d9` |
+| **Signature Schemes & Subject** | APK Signature Scheme **v2 + v3** (`RSA 4096-bit`) · `CN=VoxNexus Open Source, OU=Speech AI, O=VoxNexus, C=SG` |
 | **Certificate `SHA-256` Fingerprint** | `3D:87:1A:51:1A:7B:69:25:B8:41:2C:B6:66:34:7A:ED:2E:E1:9D:7E:E4:C6:90:A7:2F:93:D5:FE:98:3C:3B:A0` |
 | **CycloneDX 1.5 SBOM (`SHA-256`)** | `VoxNexus-ASR-Demo-v0.1.0.cdx.json` (`1a1ed6c135ce563041d71f370590ad33871fb2a20a3323ce30464b63bf6baa7e`) |
 

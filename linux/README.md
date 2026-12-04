@@ -23,7 +23,7 @@ flowchart TD
     MIC["Live Microphone Pipe (PulseAudio parec / ALSA arecord · 16 kHz s16le 60 ms)"]
     ENGINE["Sherpa-MNN C API Runtime (libsherpa-mnn-c-api.so + libMNN.so · DT_RPATH $ORIGIN/../lib)"]
     VAD["Bundled Silero VAD (share/voxnexus-openasr/vad/silero_vad.mnn · MIT)"]
-    TELEM["Linux Kernel Telemetry (/proc/self/smaps_rollup Pss & /proc/self/stat utime+stime)"]
+    TELEM["Linux Kernel Telemetry (/proc/self/smaps_rollup ASR Pss, CLOCK_PROCESS_CPUTIME_ID & /proc/{meminfo,stat})"]
 
     UI --> MODEL
     UI --> MIC
@@ -69,18 +69,18 @@ tar -xzf VoxNexus-OpenASR-v0.1.0-linux-x64.tar.gz
    - **Channel 1 — Import `.zip` Archive *(Recommended)***: Download `VoxNexus-ASR-zh-mnn.zip` (`29.51 MiB`) or `VoxNexus-ASR-en-mnn.zip` (`24.50 MiB`) in your browser and click **`Import ZH-28M .zip...`** / **`Import EN-24M .zip...`**.
    - **Channel 2 — Download with `HF_TOKEN`**: Paste a Read-scoped token (`hf_...` from `https://huggingface.co/settings/tokens`) and click **`Download ZH-28M`** or **`Download EN-24M`**.
    - **Channel 3 — Select Model Folder**: Point to an already-unzipped folder containing `encoder.mnn`, `decoder.mnn`, `joiner.mnn`, and `tokens.txt`.
-   - **Channel 4 — Rescan Local XDG Directory**: Copy files directly into `~/.local/share/voxnexus-openasr/models/{zh,en}/` and click **`Rescan Local Directory`**.
+   - **Channel 4 — Local XDG Drop Directory**: Copy files or `.zip` bundles into `~/.local/share/voxnexus-openasr/models/{zh,en}/` (`Open Drop Folder`) and click **`Rescan`** (or **`Clear Models`** to reset installed weights).
 
 ![VoxNexus OpenASR Linux Model Manager](../docs/screenshots/linux_model_manager.png)
 
 ### Step 2: Run Streaming (`60 ms`) & Offline Speech Recognition
 
-1. Select **`Chinese (ZH-28M)`** or **`English (EN-24M)`**, choose **`Streaming (60 ms)`** or **`Offline File`**, and pick CPU thread count (**`1T`**, **`2T`**, or **`4T`**).
+1. Select **`Chinese (ZH-28M)`** or **`English (EN-24M)`**, choose **`Streaming (60 ms)`** or **`Offline File`**, and pick CPU thread count (**`1T`**, **`2T`**, or **`4T`**). Language, mode, and thread selectors automatically lock while microphone capture or WAV decoding is active and reset run metrics when switched while idle.
 2. Choose any audio input action:
    - **`Start Live Mic`**: Streams live `16 kHz` mono PCM in `60 ms` (`960`-sample) chunks via `parec` (PulseAudio / PipeWire) or `arecord` (ALSA) with real-time `Silero VAD` endpointing.
-   - **`Sample (4.0s)`**: Runs the bundled `4.00 s` `16 kHz` reference utterance (`sample_zh_16k.wav` or `sample_en_16k.wav`).
-   - **`Stream WAV...` / `Select WAV...`**: Opens any local `.wav` file (automatically downmixing stereo and resampling to `16 kHz` if needed).
-3. Inspect the 4-metric Linux telemetry HUD: **`RTF`** (`compute / audio`), **`FIRST TOKEN (TTFT)`** / **`DECODE LATENCY`**, **`MEMORY (PSS)`** (read directly from `/proc/self/smaps_rollup` with `VmRSS` fallback), and **`CPU LOAD %`** (sampled from `/proc/self/stat` `utime + stime`).
+   - **`Sample (4.0s)` / `Transcribe Sample (4.0s)`**: Runs the bundled `4.00 s` `16 kHz` reference utterance (`sample_zh_16k.wav` or `sample_en_16k.wav`).
+   - **`Stream WAV...` / `Select WAV File...`**: Opens any local `.wav` file (automatically downmixing stereo and resampling to `16 kHz` if needed).
+3. Inspect the 4-card telemetry HUD separating isolated ASR inference (`Avg · Peak`) from live `1.0 s` system load: **`RTF`** (`compute / audio` + cold load), **`FIRST TOKEN (TTFT)`** / **`DECODE LATENCY`** (+ `Silero VAD` segments), **`ASR MEMORY`** (`/proc/self/smaps_rollup` `Pss` minus GTK3 UI shell baseline vs. `/proc/meminfo` system RAM), and **`ASR CPU LOAD`** (`CLOCK_PROCESS_CPUTIME_ID` normalized `0–100%` across `sysconf(_SC_NPROCESSORS_ONLN)` cores vs. `/proc/stat` `Sys Other` CPU).
 
 #### Chinese Streaming (`60 ms` Chunks + `Silero VAD`)
 

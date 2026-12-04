@@ -23,7 +23,19 @@ Provides:
 from __future__ import annotations
 
 import ctypes
-from ctypes import POINTER, Structure, byref, c_char_p, c_float, c_int, c_int32, c_void_p
+from ctypes import (
+    POINTER,
+    Structure,
+    byref,
+    c_char_p,
+    c_float,
+    c_int,
+    c_int32,
+    c_size_t,
+    c_uint32,
+    c_uint64,
+    c_void_p,
+)
 import hashlib
 import os
 from pathlib import Path
@@ -184,6 +196,41 @@ class SherpaMnnSpeechSegment(Structure):
 
 _LIB_LOCK = threading.Lock()
 _C_API_LIB: Optional[ctypes.CDLL] = None
+_DARWIN_LIBC: Optional[ctypes.CDLL] = None
+_TELEMETRY_LOCK = threading.Lock()
+_UI_SHELL_MB: Optional[float] = None
+_EVER_LOADED_ENGINE: bool = False
+_ACTIVE_ENGINES: int = 0
+_MNN_POOL_WARMED: bool = False
+
+
+def _get_darwin_libc() -> Optional[ctypes.CDLL]:
+    """Binds macOS libSystem.B.dylib Mach & rusage symbols on Darwin."""
+    global _DARWIN_LIBC
+    if sys.platform != "darwin":
+        return None
+    if _DARWIN_LIBC is not None:
+        return _DARWIN_LIBC
+    with _LIB_LOCK:
+        if _DARWIN_LIBC is not None:
+            return _DARWIN_LIBC
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.mach_host_self.argtypes = []
+        libc.mach_host_self.restype = c_uint32
+        libc.mach_task_self.argtypes = []
+        libc.mach_task_self.restype = c_uint32
+        libc.mach_port_deallocate.argtypes = [c_uint32, c_uint32]
+        libc.mach_port_deallocate.restype = c_int
+        libc.host_statistics.argtypes = [c_uint32, c_int, c_void_p, POINTER(c_uint32)]
+        libc.host_statistics.restype = c_int
+        libc.host_statistics64.argtypes = [c_uint32, c_int, c_void_p, POINTER(c_uint32)]
+        libc.host_statistics64.restype = c_int
+        libc.proc_pid_rusage.argtypes = [c_int, c_int, c_void_p]
+        libc.proc_pid_rusage.restype = c_int
+        libc.sysctlbyname.argtypes = [c_char_p, c_void_p, POINTER(c_size_t), c_void_p, c_size_t]
+        libc.sysctlbyname.restype = c_int
+        _DARWIN_LIBC = libc
+        return libc
 
 
 def detect_host_platform() -> str:
@@ -205,8 +252,37 @@ def detect_host_platform() -> str:
     raise RuntimeError(f"Unsupported OS/arch combination: {sys_name}/{mach}")
 
 
+def effective_logical_cores() -> Tuple[float, str]:
+    """Returns (effective_cores, quota_source) honoring Linux cgroup v2/v1 CPU quotas."""
+    host_cores = float(max(1, os.cpu_count() or 1))
+    cg2_max = Path("/sys/fs/cgroup/cpu.max")
+    if cg2_max.is_file():
+        try:
+            parts = cg2_max.read_text(encoding="utf-8", errors="ignore").strip().split()
+            if len(parts) >= 2 and parts[0] != "max":
+                quota = float(parts[0])
+                period = float(parts[1])
+                if quota > 0.0 and period > 0.0:
+                    return min(host_cores, max(0.1, quota / period)), "cgroup_v2"
+        except Exception:
+            pass
+
+    cg1_quota = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    cg1_period = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if cg1_quota.is_file() and cg1_period.is_file():
+        try:
+            q_us = float(cg1_quota.read_text(encoding="utf-8", errors="ignore").strip())
+            p_us = float(cg1_period.read_text(encoding="utf-8", errors="ignore").strip())
+            if q_us > 0.0 and p_us > 0.0:
+                return min(host_cores, max(0.1, q_us / p_us)), "cgroup_v1"
+        except Exception:
+            pass
+
+    return host_cores, "host"
+
+
 def read_process_memory_mb() -> float:
-    """Returns current process PSS/RSS memory in MB (Linux smaps_rollup or POSIX getrusage)."""
+    """Returns current process physical memory in MB (Linux PSS/VmRSS or macOS ri_phys_footprint)."""
     smaps_rollup = Path("/proc/self/smaps_rollup")
     if smaps_rollup.is_file():
         try:
@@ -219,7 +295,7 @@ def read_process_memory_mb() -> float:
                     rss_kb = float(line.split()[1])
             chosen = pss_kb if pss_kb is not None else rss_kb
             if chosen is not None and chosen > 0:
-                return round(chosen / 1024.0, 1)
+                return round(chosen / 1024.0, 2)
         except Exception:
             pass
 
@@ -228,14 +304,427 @@ def read_process_memory_mb() -> float:
         try:
             for line in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if line.startswith("VmRSS:"):
-                    return round(float(line.split()[1]) / 1024.0, 1)
+                    return round(float(line.split()[1]) / 1024.0, 2)
         except Exception:
             pass
 
+    if sys.platform == "darwin":
+        libc = _get_darwin_libc()
+        if libc is not None:
+            try:
+                buf = ctypes.create_string_buffer(512)
+                if libc.proc_pid_rusage(os.getpid(), 4, buf) == 0:
+                    phys_bytes = struct.unpack_from("<Q", buf.raw, 72)[0]
+                    if phys_bytes > 0:
+                        return round(phys_bytes / (1024.0 * 1024.0), 2)
+            except Exception:
+                pass
+
     rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     if sys.platform == "darwin":
-        return round(rss / (1024.0 * 1024.0), 1)
-    return round(rss / 1024.0, 1)
+        return round(rss / (1024.0 * 1024.0), 2)
+    return round(rss / 1024.0, 2)
+
+
+def capture_ui_shell_baseline_mb() -> float:
+    """Captures host UI/runtime shell memory baseline before any .mnn model is loaded."""
+    global _UI_SHELL_MB
+    now_mb = read_process_memory_mb()
+    with _TELEMETRY_LOCK:
+        if not _EVER_LOADED_ENGINE and _ACTIVE_ENGINES == 0:
+            _UI_SHELL_MB = now_mb
+        elif _UI_SHELL_MB is None:
+            _UI_SHELL_MB = now_mb
+        return float(_UI_SHELL_MB)
+
+
+def active_engine_count() -> int:
+    with _TELEMETRY_LOCK:
+        return int(_ACTIVE_ENGINES)
+
+
+def read_memory_breakdown() -> Dict[str, Any]:
+    """Splits current process footprint into isolated ASR MB vs UI/Python shell MB."""
+    global _UI_SHELL_MB
+    total_mb = read_process_memory_mb()
+    with _TELEMETRY_LOCK:
+        loaded = _ACTIVE_ENGINES > 0
+        if not _EVER_LOADED_ENGINE and not loaded:
+            _UI_SHELL_MB = total_mb
+            shell_mb = total_mb
+        elif _UI_SHELL_MB is not None:
+            shell_mb = min(_UI_SHELL_MB, total_mb)
+        else:
+            shell_mb = total_mb if not loaded else 0.0
+        asr_mb = max(0.0, total_mb - shell_mb) if loaded else 0.0
+    return {
+        "asr_mem_mb": round(asr_mb, 2),
+        "ui_shell_mb": round(shell_mb, 1),
+        "process_mem_mb": round(total_mb, 1),
+        "engine_loaded": loaded,
+    }
+
+
+def read_system_memory_gb(asr_mem_mb: float = 0.0) -> Tuple[float, float]:
+    """Returns (sys_other_used_gb, sys_total_gb) for Linux cgroup/host or macOS VM."""
+    raw_used_gb = 0.0
+    raw_total_gb = 0.0
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            kv: Dict[str, int] = {}
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    key = parts[0].rstrip(":")
+                    if parts[1].isdigit():
+                        kv[key] = int(parts[1])
+            total_kb = kv.get("MemTotal", 0)
+            avail_kb = kv.get(
+                "MemAvailable",
+                kv.get("MemFree", 0) + kv.get("Buffers", 0) + kv.get("Cached", 0),
+            )
+            host_total_b = total_kb * 1024
+            host_used_b = max(0, (total_kb - avail_kb) * 1024)
+            raw_total_gb = host_total_b / (1024.0 ** 3)
+            raw_used_gb = host_used_b / (1024.0 ** 3)
+
+            cg2_max = Path("/sys/fs/cgroup/memory.max")
+            cg2_cur = Path("/sys/fs/cgroup/memory.current")
+            if cg2_max.is_file() and cg2_cur.is_file():
+                max_txt = cg2_max.read_text(encoding="utf-8", errors="ignore").strip()
+                if max_txt.isdigit():
+                    cg_lim = int(max_txt)
+                    if 0 < cg_lim < host_total_b:
+                        cg_used = int(cg2_cur.read_text(encoding="utf-8", errors="ignore").strip())
+                        raw_total_gb = cg_lim / (1024.0 ** 3)
+                        raw_used_gb = min(raw_total_gb, max(0.0, cg_used / (1024.0 ** 3)))
+            else:
+                cg1_max = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                cg1_cur = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+                if cg1_max.is_file() and cg1_cur.is_file():
+                    cg_lim = int(cg1_max.read_text(encoding="utf-8", errors="ignore").strip())
+                    if 0 < cg_lim < host_total_b:
+                        cg_used = int(cg1_cur.read_text(encoding="utf-8", errors="ignore").strip())
+                        raw_total_gb = cg_lim / (1024.0 ** 3)
+                        raw_used_gb = min(raw_total_gb, max(0.0, cg_used / (1024.0 ** 3)))
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        libc = _get_darwin_libc()
+        if libc is not None:
+            try:
+                memsize = c_uint64(0)
+                sz = c_size_t(ctypes.sizeof(memsize))
+                if libc.sysctlbyname(b"hw.memsize", byref(memsize), byref(sz), None, c_size_t(0)) == 0:
+                    raw_total_gb = memsize.value / (1024.0 ** 3)
+                host = libc.mach_host_self()
+                try:
+                    # vm_statistics64 (#pragma pack(4), 38 uint32 words):
+                    # free=0, active=1, inactive=2, wire=3, purgeable=22, compressor=32, internal=35
+                    vm = (c_uint32 * 38)()
+                    cnt = c_uint32(38)
+                    if libc.host_statistics64(host, 4, vm, byref(cnt)) == 0:
+                        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+                        wire_p = int(vm[3])
+                        purge_p = int(vm[22])
+                        comp_p = int(vm[32])
+                        internal_p = int(vm[35])
+                        if internal_p > 0:
+                            used_pages = max(0, internal_p - purge_p) + wire_p + comp_p
+                        else:
+                            used_pages = int(vm[1]) + wire_p + comp_p
+                        raw_used_gb = (used_pages * page_sz) / (1024.0 ** 3)
+                        if raw_total_gb > 0.0:
+                            raw_used_gb = min(raw_total_gb, max(0.0, raw_used_gb))
+                finally:
+                    libc.mach_port_deallocate(libc.mach_task_self(), host)
+            except Exception:
+                pass
+
+    sys_other_gb = max(0.0, raw_used_gb - max(0.0, asr_mem_mb) / 1024.0)
+    return round(sys_other_gb, 2), round(raw_total_gb, 2)
+
+
+def _read_raw_cpu_snapshot() -> Dict[str, Any]:
+    """Reads monotonic ns, process CPU ns, and host/container CPU counters."""
+    eff_cores, quota_src = effective_logical_cores()
+    wall_ns = time.perf_counter_ns()
+    proc_ns = time.process_time_ns()
+    snap: Dict[str, Any] = {
+        "wall_ns": wall_ns,
+        "proc_ns": proc_ns,
+        "eff_cores": eff_cores,
+        "quota_src": quota_src,
+        "kind": "none",
+    }
+
+    if quota_src == "cgroup_v2":
+        cg_stat = Path("/sys/fs/cgroup/cpu.stat")
+        if cg_stat.is_file():
+            try:
+                for line in cg_stat.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("usage_usec "):
+                        snap["kind"] = "cgroup_ns"
+                        snap["cg_ns"] = int(line.split()[1]) * 1000
+                        return snap
+            except Exception:
+                pass
+    elif quota_src == "cgroup_v1":
+        for p_str in ("/sys/fs/cgroup/cpu/cpuacct.usage", "/sys/fs/cgroup/cpuacct/cpuacct.usage"):
+            cg_acct = Path(p_str)
+            if cg_acct.is_file():
+                try:
+                    snap["kind"] = "cgroup_ns"
+                    snap["cg_ns"] = int(cg_acct.read_text(encoding="utf-8", errors="ignore").strip())
+                    return snap
+                except Exception:
+                    pass
+
+    proc_stat = Path("/proc/stat")
+    if proc_stat.is_file():
+        try:
+            first = proc_stat.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            vals = [int(x) for x in first.split()[1:]]
+            if len(vals) >= 4:
+                idle_all = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                total = sum(vals)
+                snap["kind"] = "ticks"
+                snap["busy"] = max(0, total - idle_all)
+                snap["total"] = total
+                return snap
+        except Exception:
+            pass
+
+    if sys.platform == "darwin":
+        libc = _get_darwin_libc()
+        if libc is not None:
+            try:
+                host = libc.mach_host_self()
+                try:
+                    ticks = (c_uint32 * 4)()
+                    cnt = c_uint32(4)
+                    if libc.host_statistics(host, 3, ticks, byref(cnt)) == 0:
+                        snap["kind"] = "darwin_ticks"
+                        snap["ticks"] = (int(ticks[0]), int(ticks[1]), int(ticks[2]), int(ticks[3]))
+                        return snap
+                finally:
+                    libc.mach_port_deallocate(libc.mach_task_self(), host)
+            except Exception:
+                pass
+
+    return snap
+
+
+def _compute_sys_other_from_snapshots(
+    prev: Dict[str, Any],
+    curr: Dict[str, Any],
+    override_proc_pct: Optional[float] = None,
+) -> Optional[float]:
+    eff_cores = max(0.1, float(curr.get("eff_cores", 1.0)))
+    dt_wall = curr["wall_ns"] - prev["wall_ns"]
+    if dt_wall <= 0:
+        return None
+    dt_proc = max(0, curr["proc_ns"] - prev["proc_ns"])
+    proc_pct = (
+        override_proc_pct
+        if override_proc_pct is not None
+        else min(100.0, max(0.0, (dt_proc / (dt_wall * eff_cores)) * 100.0))
+    )
+
+    kind = curr.get("kind")
+    if kind != prev.get("kind"):
+        return None
+
+    total_pct: Optional[float] = None
+    if kind == "cgroup_ns":
+        d_cg = max(0, int(curr["cg_ns"]) - int(prev["cg_ns"]))
+        total_pct = min(100.0, max(0.0, (d_cg / (dt_wall * eff_cores)) * 100.0))
+    elif kind == "ticks":
+        d_tot = int(curr["total"]) - int(prev["total"])
+        d_busy = max(0, int(curr["busy"]) - int(prev["busy"]))
+        if d_tot > 0:
+            total_pct = min(100.0, max(0.0, (d_busy / d_tot) * 100.0))
+    elif kind == "darwin_ticks":
+        t0 = prev["ticks"]
+        t1 = curr["ticks"]
+        du = (t1[0] - t0[0]) & 0xFFFFFFFF
+        ds = (t1[1] - t0[1]) & 0xFFFFFFFF
+        di = (t1[2] - t0[2]) & 0xFFFFFFFF
+        dn = (t1[3] - t0[3]) & 0xFFFFFFFF
+        d_busy = du + ds + dn
+        d_tot = d_busy + di
+        if d_tot > 0:
+            total_pct = min(100.0, max(0.0, (d_busy / d_tot) * 100.0))
+
+    if total_pct is None:
+        return None
+    return round(min(100.0, max(0.0, total_pct - proc_pct)), 1)
+
+
+_PREV_SYS_CPU_SNAP: Dict[str, Any] = _read_raw_cpu_snapshot()
+_LAST_SYS_CPU_OTHER_PCT: float = 0.0
+
+
+def read_system_other_cpu_pct() -> float:
+    """Computes System/Container Other CPU % (0-100%) using module-state rolling delta."""
+    global _PREV_SYS_CPU_SNAP, _LAST_SYS_CPU_OTHER_PCT
+    curr = _read_raw_cpu_snapshot()
+    with _TELEMETRY_LOCK:
+        dt_wall = curr["wall_ns"] - _PREV_SYS_CPU_SNAP["wall_ns"]
+        if dt_wall < 20_000_000:  # < 20 ms: reuse cached reading to avoid 0-tick quantization
+            return _LAST_SYS_CPU_OTHER_PCT
+        val = _compute_sys_other_from_snapshots(_PREV_SYS_CPU_SNAP, curr)
+        if val is not None:
+            _PREV_SYS_CPU_SNAP = curr
+            _LAST_SYS_CPU_OTHER_PCT = val
+        return _LAST_SYS_CPU_OTHER_PCT
+
+
+def read_idle_telemetry(
+    threads: int = 2,
+    mode: str = "streaming",
+    model_installed: bool = True,
+    cold_load_ms: float = 0.0,
+) -> Dict[str, Any]:
+    """Builds a live Idle telemetry snapshot (no fake 0 RTF/Latency; real live RAM/CPU)."""
+    eff_cores, quota_src = effective_logical_cores()
+    mem = read_memory_breakdown()
+    sys_used_gb, sys_total_gb = read_system_memory_gb(asr_mem_mb=mem["asr_mem_mb"])
+    sys_other_cpu = read_system_other_cpu_pct()
+    return {
+        "has_run_stats": False,
+        "mode": "streaming" if mode.lower().startswith("stream") else "offline",
+        "threads": max(1, int(threads)),
+        "cold_load_ms": round(float(cold_load_ms), 2),
+        "model_installed": bool(model_installed),
+        "engine_loaded": mem["engine_loaded"],
+        "memory_mb": mem["process_mem_mb"],
+        "asr_mem_current_mb": round(mem["asr_mem_mb"], 1),
+        "asr_mem_avg_mb": 0.0,
+        "asr_mem_peak_mb": 0.0,
+        "ui_shell_mb": mem["ui_shell_mb"],
+        "sys_mem_used_gb": sys_used_gb,
+        "sys_mem_total_gb": sys_total_gb,
+        "effective_cores": round(eff_cores, 2),
+        "logical_cores": max(1, int(round(eff_cores))),
+        "is_cgroup_cpu_quota": quota_src != "host",
+        "asr_cpu_current_pct": 0.0,
+        "asr_cpu_avg_pct": 0.0,
+        "asr_cpu_peak_pct": 0.0,
+        "sys_cpu_other_pct": sys_other_cpu,
+    }
+
+
+class _InferenceTelemetryTracker:
+    """Samples isolated ASR CPU (Avg & >=5ms Peak) and ASR Memory across decode windows."""
+
+    def __init__(self) -> None:
+        self.start_snap = _read_raw_cpu_snapshot()
+        self.eff_cores = max(0.1, float(self.start_snap["eff_cores"]))
+        self.quota_src = str(self.start_snap["quota_src"])
+        self.start_wall_ns: int = int(self.start_snap["wall_ns"])
+        self.start_proc_ns: int = int(self.start_snap["proc_ns"])
+        self.win_wall_ns: int = self.start_wall_ns
+        self.win_proc_ns: int = self.start_proc_ns
+        self.cpu_peak_pct: float = 0.0
+
+        init_mem = read_memory_breakdown()["asr_mem_mb"]
+        self.mem_sum_mb: float = init_mem
+        self.mem_count: int = 1
+        self.mem_peak_mb: float = init_mem
+
+    def sample_if_due(self, min_window_ns: int = 5_000_000) -> None:
+        now_w = time.perf_counter_ns()
+        dt_w = now_w - self.win_wall_ns
+        if dt_w < min_window_ns:
+            return
+        now_p = time.process_time_ns()
+        dt_p = max(0, now_p - self.win_proc_ns)
+        win_pct = min(100.0, max(0.0, (dt_p / (dt_w * self.eff_cores)) * 100.0))
+        if win_pct > self.cpu_peak_pct:
+            self.cpu_peak_pct = win_pct
+
+        m_mb = read_memory_breakdown()["asr_mem_mb"]
+        self.mem_sum_mb += m_mb
+        self.mem_count += 1
+        if m_mb > self.mem_peak_mb:
+            self.mem_peak_mb = m_mb
+
+        self.win_wall_ns = now_w
+        self.win_proc_ns = now_p
+
+    def finalize(self) -> Dict[str, Any]:
+        global _PREV_SYS_CPU_SNAP, _LAST_SYS_CPU_OTHER_PCT
+        end_snap = _read_raw_cpu_snapshot()
+        end_w = int(end_snap["wall_ns"])
+        end_p = int(end_snap["proc_ns"])
+
+        tail_dt_w = end_w - self.win_wall_ns
+        if tail_dt_w >= 2_000_000:
+            tail_dt_p = max(0, end_p - self.win_proc_ns)
+            tail_pct = min(100.0, max(0.0, (tail_dt_p / (tail_dt_w * self.eff_cores)) * 100.0))
+            if tail_pct > self.cpu_peak_pct:
+                self.cpu_peak_pct = tail_pct
+
+        end_mem = read_memory_breakdown()
+        final_asr_mb = end_mem["asr_mem_mb"]
+        self.mem_sum_mb += final_asr_mb
+        self.mem_count += 1
+        if final_asr_mb > self.mem_peak_mb:
+            self.mem_peak_mb = final_asr_mb
+
+        tot_dt_w = max(1, end_w - self.start_wall_ns)
+        tot_dt_p = max(0, end_p - self.start_proc_ns)
+        avg_cpu = min(100.0, max(0.0, (tot_dt_p / (tot_dt_w * self.eff_cores)) * 100.0))
+        peak_cpu = min(100.0, max(self.cpu_peak_pct, avg_cpu))
+        avg_mem = self.mem_sum_mb / max(1, self.mem_count)
+        peak_mem = max(self.mem_peak_mb, avg_mem)
+
+        sys_other: Optional[float] = None
+        if tot_dt_w >= 250_000_000:
+            sys_other = _compute_sys_other_from_snapshots(
+                self.start_snap, end_snap, override_proc_pct=avg_cpu
+            )
+        with _TELEMETRY_LOCK:
+            if sys_other is not None:
+                _PREV_SYS_CPU_SNAP = end_snap
+                _LAST_SYS_CPU_OTHER_PCT = sys_other
+            else:
+                span_ns = end_w - int(_PREV_SYS_CPU_SNAP["wall_ns"])
+                if span_ns >= 150_000_000:
+                    rolling = _compute_sys_other_from_snapshots(_PREV_SYS_CPU_SNAP, end_snap)
+                    if rolling is not None:
+                        _PREV_SYS_CPU_SNAP = end_snap
+                        _LAST_SYS_CPU_OTHER_PCT = rolling
+                elif _LAST_SYS_CPU_OTHER_PCT == 0.0:
+                    direct = _compute_sys_other_from_snapshots(
+                        self.start_snap, end_snap, override_proc_pct=avg_cpu
+                    )
+                    if direct is not None:
+                        _LAST_SYS_CPU_OTHER_PCT = direct
+                sys_other = _LAST_SYS_CPU_OTHER_PCT
+
+        sys_used_gb, sys_total_gb = read_system_memory_gb(asr_mem_mb=final_asr_mb)
+        return {
+            "has_run_stats": True,
+            "engine_loaded": end_mem["engine_loaded"],
+            "memory_mb": end_mem["process_mem_mb"],
+            "asr_mem_current_mb": round(final_asr_mb, 1),
+            "asr_mem_avg_mb": round(avg_mem, 1),
+            "asr_mem_peak_mb": round(peak_mem, 1),
+            "ui_shell_mb": end_mem["ui_shell_mb"],
+            "sys_mem_used_gb": sys_used_gb,
+            "sys_mem_total_gb": sys_total_gb,
+            "effective_cores": round(self.eff_cores, 2),
+            "logical_cores": max(1, int(round(self.eff_cores))),
+            "is_cgroup_cpu_quota": self.quota_src != "host",
+            "asr_cpu_current_pct": round(avg_cpu, 1),
+            "asr_cpu_avg_pct": round(avg_cpu, 1),
+            "asr_cpu_peak_pct": round(peak_cpu, 1),
+            "sys_cpu_other_pct": round(float(sys_other), 1),
+        }
 
 
 def _clear_elf64_execstack_if_needed(lib_file: Path) -> Path:
@@ -508,17 +997,43 @@ class VoxNexusSherpaMnnEngine:
         cfg.blank_penalty = resolved_bp
         cfg.enable_endpoint = 0
 
+        t0_pre_mem = read_process_memory_mb()
+        need_pool_warm = False
+        with _TELEMETRY_LOCK:
+            global _UI_SHELL_MB, _EVER_LOADED_ENGINE, _ACTIVE_ENGINES, _MNN_POOL_WARMED
+            if not _EVER_LOADED_ENGINE and _ACTIVE_ENGINES == 0:
+                _UI_SHELL_MB = t0_pre_mem if _UI_SHELL_MB is None else min(_UI_SHELL_MB, t0_pre_mem)
+            elif _ACTIVE_ENGINES == 0 and _UI_SHELL_MB is not None:
+                _UI_SHELL_MB = min(_UI_SHELL_MB, t0_pre_mem)
+            if not _MNN_POOL_WARMED:
+                need_pool_warm = True
+                _MNN_POOL_WARMED = True
+
+        # Pre-size MNN 3.6.2 singleton ThreadPool to >=4 threads after UI baseline capture
+        # so runtime 1T <-> 2T <-> 4T switching in a single process is never capped at 2T.
+        if need_pool_warm and self.vad_model_path and self.vad_model_path.is_file():
+            warm_vad = self._create_vad(num_threads=max(self.num_threads, 4))
+            if warm_vad:
+                self.lib.SherpaMnnDestroyVoiceActivityDetector(warm_vad)
+
         t0 = time.perf_counter()
         self._rec = self.lib.SherpaMnnCreateOnlineRecognizer(byref(cfg))
         self.cold_load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if not self._rec:
             raise RuntimeError(f"Failed to create SherpaMnnOnlineRecognizer from {self.model_dir}")
 
+        with _TELEMETRY_LOCK:
+            _EVER_LOADED_ENGINE = True
+            _ACTIVE_ENGINES += 1
+
     def close(self) -> None:
+        global _ACTIVE_ENGINES
         with self._lock:
             if getattr(self, "_rec", None):
                 self.lib.SherpaMnnDestroyOnlineRecognizer(self._rec)
                 self._rec = None
+                with _TELEMETRY_LOCK:
+                    _ACTIVE_ENGINES = max(0, _ACTIVE_ENGINES - 1)
 
     def __del__(self) -> None:
         try:
@@ -526,7 +1041,7 @@ class VoxNexusSherpaMnnEngine:
         except Exception:
             pass
 
-    def _create_vad(self) -> Optional[c_void_p]:
+    def _create_vad(self, num_threads: int = 1) -> Optional[c_void_p]:
         if not self.vad_model_path or not self.vad_model_path.is_file():
             return None
         vad_b = str(self.vad_model_path).encode("utf-8")
@@ -539,7 +1054,7 @@ class VoxNexusSherpaMnnEngine:
         vcfg.silero_vad.window_size = 512
         vcfg.silero_vad.max_speech_duration = 20.0
         vcfg.sample_rate = 16000
-        vcfg.num_threads = 1
+        vcfg.num_threads = max(1, int(num_threads))
         vcfg.provider = prov_b
         vcfg.debug = 0
         return self.lib.SherpaMnnCreateVoiceActivityDetector(byref(vcfg), c_float(60.0))
@@ -618,12 +1133,12 @@ class VoxNexusSherpaMnnEngine:
 
         out["cold_load_ms"] = self.cold_load_ms
         out["threads"] = self.num_threads
-        out["memory_mb"] = read_process_memory_mb()
         return out
 
     def _run_streaming_locked(
         self, arr: np.ndarray, audio_ms: float, use_vad: bool, chunk_ms: int
     ) -> Dict[str, Any]:
+        tracker = _InferenceTelemetryTracker()
         t0 = time.perf_counter()
         step = max(320, int(16000 * chunk_ms / 1000))
         vad = self._create_vad() if use_vad else None
@@ -655,6 +1170,7 @@ class VoxNexusSherpaMnnEngine:
                 while self.lib.SherpaMnnIsOnlineStreamReady(self._rec, stream):
                     self.lib.SherpaMnnDecodeOnlineStream(self._rec, stream)
 
+                tracker.sample_if_due()
                 if first_token_ms is None:
                     partial = self._read_stream_text(stream)
                     if partial:
@@ -672,6 +1188,7 @@ class VoxNexusSherpaMnnEngine:
             self.lib.SherpaMnnOnlineStreamInputFinished(stream)
             while self.lib.SherpaMnnIsOnlineStreamReady(self._rec, stream):
                 self.lib.SherpaMnnDecodeOnlineStream(self._rec, stream)
+                tracker.sample_if_due()
             text = self._read_stream_text(stream)
             if text and first_token_ms is None:
                 first_token_ms = (time.perf_counter() - t0) * 1000.0
@@ -681,7 +1198,8 @@ class VoxNexusSherpaMnnEngine:
                 self.lib.SherpaMnnDestroyVoiceActivityDetector(vad)
 
         compute_ms = (time.perf_counter() - t0) * 1000.0
-        return {
+        perf = tracker.finalize()
+        res = {
             "text": text,
             "mode": "streaming",
             "audio_sec": round(audio_ms / 1000.0, 2),
@@ -691,12 +1209,16 @@ class VoxNexusSherpaMnnEngine:
             "rtf": round(compute_ms / audio_ms, 4),
             "vad_segments": max(1, vad_segments) if (use_vad and text) else vad_segments,
         }
+        res.update(perf)
+        return res
 
     def _run_offline_locked(
         self, arr: np.ndarray, audio_ms: float, use_vad: bool
     ) -> Dict[str, Any]:
+        tracker = _InferenceTelemetryTracker()
         t0 = time.perf_counter()
         raw_segs = self.segment_with_silero_vad(arr) if use_vad else [(0, arr)]
+        tracker.sample_if_due()
         vad_count = len(raw_segs)
         if not raw_segs:
             raw_segs = [(0, arr)]
@@ -717,6 +1239,7 @@ class VoxNexusSherpaMnnEngine:
                 self.lib.SherpaMnnOnlineStreamInputFinished(stream)
                 while self.lib.SherpaMnnIsOnlineStreamReady(self._rec, stream):
                     self.lib.SherpaMnnDecodeOnlineStream(self._rec, stream)
+                    tracker.sample_if_due()
                 t_seg = self._read_stream_text(stream)
                 if t_seg:
                     texts.append(t_seg)
@@ -731,7 +1254,8 @@ class VoxNexusSherpaMnnEngine:
                 self.lib.SherpaMnnDestroyOnlineStream(stream)
 
         compute_ms = (time.perf_counter() - t0) * 1000.0
-        return {
+        perf = tracker.finalize()
+        res = {
             "text": " ".join(texts).strip(),
             "mode": "offline",
             "audio_sec": round(audio_ms / 1000.0, 2),
@@ -742,3 +1266,5 @@ class VoxNexusSherpaMnnEngine:
             "vad_segments": vad_count,
             "segments": seg_details,
         }
+        res.update(perf)
+        return res

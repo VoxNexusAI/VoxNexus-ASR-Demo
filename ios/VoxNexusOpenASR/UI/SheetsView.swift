@@ -59,6 +59,8 @@ struct ModelManagerSheet: View {
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(BrandPalette.textPrimary)
+                            .disabled(vm.isConfigLocked || vm.isDownloadingModel)
+                            .opacity((vm.isConfigLocked || vm.isDownloadingModel) ? 0.52 : 1.0)
                         }
                     }
 
@@ -103,13 +105,15 @@ struct ModelManagerSheet: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(BrandPalette.textSecondary)
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Button {
                                 if let u = URL(string: vm.selectedLanguage.hfRepoUrl) { openURL(u) }
                             } label: {
                                 Label("Open Hugging Face Repo", systemImage: "safari")
                                     .font(.system(size: 11.5, weight: .semibold))
-                                    .padding(.horizontal, 10)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                                    .padding(.horizontal, 9)
                                     .padding(.vertical, 6)
                                     .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 7))
                             }
@@ -121,7 +125,9 @@ struct ModelManagerSheet: View {
                             } label: {
                                 Label("Commercial License Portal", systemImage: "building.2")
                                     .font(.system(size: 11.5, weight: .semibold))
-                                    .padding(.horizontal, 10)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                                    .padding(.horizontal, 9)
                                     .padding(.vertical, 6)
                                     .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 7))
                             }
@@ -130,6 +136,7 @@ struct ModelManagerSheet: View {
                         }
                     }
                     .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(BrandPalette.cardBg, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(BrandPalette.cardBorder, lineWidth: 1))
 
@@ -144,12 +151,15 @@ struct ModelManagerSheet: View {
                         } label: {
                             Label("Select \(vm.selectedLanguage.zipFileName) ...", systemImage: "doc.zipper")
                                 .font(.system(size: 12.5, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.84)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
                                 .background(BrandPalette.accentCyan, in: RoundedRectangle(cornerRadius: 8))
                                 .foregroundStyle(Color(red: 8 / 255, green: 14 / 255, blue: 26 / 255))
                         }
                         .buttonStyle(.plain)
+                        .disabled(vm.isBusy || vm.isDownloadingModel)
                     }
 
                     // Channel 2: HF_TOKEN Direct Download
@@ -179,7 +189,7 @@ struct ModelManagerSheet: View {
                                         .foregroundStyle(Color.white)
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(vm.isDownloadingModel)
+                                .disabled(vm.isDownloadingModel || vm.isBusy)
                             }
 
                             if vm.isDownloadingModel || !vm.downloadStatusText.isEmpty {
@@ -198,30 +208,36 @@ struct ModelManagerSheet: View {
                         title: "Import Unzipped Model Folder or Loose Files",
                         detail: "Pick an unzipped folder or multi-select encoder.mnn, decoder.mnn, joiner.mnn, and tokens.txt (browser suffixes like 'encoder (1).mnn' are normalized automatically)."
                     ) {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Button {
                                 vm.presentFileImporter(for: .modelFolder)
                             } label: {
                                 Label("Select Folder...", systemImage: "folder")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 12)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.84)
+                                    .padding(.horizontal, 11)
                                     .padding(.vertical, 7)
                                     .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 7))
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(BrandPalette.textPrimary)
+                            .disabled(vm.isBusy || vm.isDownloadingModel)
 
                             Button {
                                 vm.presentFileImporter(for: .modelLooseFiles)
                             } label: {
                                 Label("Select Loose Files...", systemImage: "doc.on.doc")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 12)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.84)
+                                    .padding(.horizontal, 11)
                                     .padding(.vertical, 7)
                                     .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 7))
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(BrandPalette.textPrimary)
+                            .disabled(vm.isBusy || vm.isDownloadingModel)
                         }
                     }
 
@@ -236,7 +252,7 @@ struct ModelManagerSheet: View {
                         title: "Scan Local Drop Folder (Finder / iOS Files App)",
                         detail: "Drop model files or \(vm.selectedLanguage.zipFileName) into \(dropPath) and tap Scan."
                     ) {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             #if os(macOS)
                             Button {
                                 vm.openLocalDropFolderInFinder(language: vm.selectedLanguage)
@@ -256,12 +272,15 @@ struct ModelManagerSheet: View {
                             } label: {
                                 Label("Scan Local Folder", systemImage: "arrow.clockwise")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 12)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                                    .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
                                     .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 7))
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(BrandPalette.accentCyan)
+                            .disabled(vm.isBusy || vm.isDownloadingModel)
 
                             if vm.activeModelStatus.isInstalled {
                                 Button {
@@ -269,12 +288,15 @@ struct ModelManagerSheet: View {
                                 } label: {
                                     Label("Remove Installed Model", systemImage: "trash")
                                         .font(.system(size: 12, weight: .semibold))
-                                        .padding(.horizontal, 12)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.82)
+                                        .padding(.horizontal, 10)
                                         .padding(.vertical, 7)
                                         .background(BrandPalette.dangerRed.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
                                 }
                                 .buttonStyle(.plain)
                                 .foregroundStyle(BrandPalette.dangerRed)
+                                .disabled(vm.isBusy || vm.isDownloadingModel)
                             }
                         }
                     }

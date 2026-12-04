@@ -129,21 +129,28 @@ final class AppViewModel: ObservableObject {
     @Published var selectedLanguage: AsrLanguage = .zh {
         didSet {
             if oldValue != selectedLanguage {
+                guard !isConfigLocked && !isDownloadingModel else {
+                    selectedLanguage = oldValue
+                    return
+                }
                 handleLanguageChanged()
             }
         }
     }
     @Published var selectedMode: AsrMode = .streaming {
         didSet {
-            if isRecordingMic && selectedMode != .streaming {
-                stopLiveMicrophone()
+            if oldValue != selectedMode {
+                guard !isConfigLocked else {
+                    selectedMode = oldValue
+                    return
+                }
             }
         }
     }
     @Published var threadCount: Int = 2 {
         didSet {
             if oldValue != threadCount {
-                guard !isRecordingMic && !isBusy else {
+                guard !isConfigLocked else {
                     threadCount = oldValue
                     return
                 }
@@ -154,7 +161,7 @@ final class AppViewModel: ObservableObject {
     }
 
     var isConfigLocked: Bool {
-        isRecordingMic || isBusy
+        isRecordingMic || isStartingMic || isBusy
     }
 
     func selectThreadCount(_ count: Int) {
@@ -199,7 +206,15 @@ final class AppViewModel: ObservableObject {
     // Sheets & Unified File Importer
     @Published var showModelManagerSheet: Bool = false
     @Published var showLegalSheet: Bool = false
-    @Published var showFileImporter: Bool = false
+    @Published var showFileImporter: Bool = false {
+        didSet {
+            #if !os(macOS)
+            if oldValue && !showFileImporter {
+                handleIosFileImporterDismissed()
+            }
+            #endif
+        }
+    }
     @Published var activeImportPurpose: FileImportPurpose = .modelZip
     @Published var hfTokenInput: String = ""
 
@@ -208,6 +223,9 @@ final class AppViewModel: ObservableObject {
     private let audioCapture = AudioCaptureService()
     private var liveMicContinuation: AsyncStream<[Float]>.Continuation?
     private var liveMicConsumerTask: Task<Void, Never>?
+    private var isStartingMic = false
+    private var reopenModelManagerOnImporterDismiss = false
+    private var didReceiveImporterSelection = false
     private var didRunStartupHook = false
     private var sysTelemetryTimer: Timer?
     private var prevHostBusyTicks: UInt64 = 0
@@ -381,17 +399,33 @@ final class AppViewModel: ObservableObject {
         #if os(macOS)
         presentMacOpenPanel(for: purpose)
         #else
+        errorMessage = nil
+        didReceiveImporterSelection = false
+        reopenModelManagerOnImporterDismiss = showModelManagerSheet
         // Dismiss active sheet first on iOS so system fileImporter presents cleanly
         if showModelManagerSheet {
             showModelManagerSheet = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                self.showFileImporter = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { [weak self] in
+                self?.showFileImporter = true
             }
             return
         }
         showFileImporter = true
         #endif
     }
+
+    #if !os(macOS)
+    private func handleIosFileImporterDismissed() {
+        guard reopenModelManagerOnImporterDismiss else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+            guard let self else { return }
+            if self.reopenModelManagerOnImporterDismiss && !self.didReceiveImporterSelection && !self.isBusy {
+                self.reopenModelManagerOnImporterDismiss = false
+                self.showModelManagerSheet = true
+            }
+        }
+    }
+    #endif
 
     #if os(macOS)
     private func presentMacOpenPanel(for purpose: FileImportPurpose) {
@@ -478,9 +512,19 @@ final class AppViewModel: ObservableObject {
     func handleFileImportResult(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let err):
+            let nsErr = err as NSError
+            if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError {
+                return
+            }
             errorMessage = err.localizedDescription
+            if reopenModelManagerOnImporterDismiss {
+                reopenModelManagerOnImporterDismiss = false
+                showModelManagerSheet = true
+            }
         case .success(let urls):
             guard !urls.isEmpty else { return }
+            didReceiveImporterSelection = true
+            reopenModelManagerOnImporterDismiss = false
             switch activeImportPurpose {
             case .modelZip:
                 importZipFile(url: urls[0], language: selectedLanguage)
@@ -528,8 +572,12 @@ final class AppViewModel: ObservableObject {
                 let outcome = try repo.importFolderOrLooseFiles(urls: urls, for: language)
                 refreshModelStatuses()
                 statusBanner = outcome.summary
-                if outcome.status.isInstalled && language == selectedLanguage {
-                    await preloadActiveModelIfAvailable(forceReload: true)
+                if outcome.status.isInstalled {
+                    if language == selectedLanguage {
+                        await preloadActiveModelIfAvailable(forceReload: true)
+                    }
+                } else {
+                    errorMessage = outcome.summary
                 }
             } catch {
                 errorMessage = error.localizedDescription
@@ -610,15 +658,17 @@ final class AppViewModel: ObservableObject {
     }
 
     func startLiveMicrophone() {
-        guard !isRecordingMic else { return }
+        guard !isRecordingMic && !isStartingMic && !isBusy else { return }
         guard activeModelStatus.isInstalled else {
             errorMessage = "Please install \(selectedLanguage.fullModelId) first before starting Live Mic."
             showModelManagerSheet = true
             return
         }
         errorMessage = nil
+        isStartingMic = true
 
         Task {
+            defer { self.isStartingMic = false }
             let granted = await AudioCaptureService.requestMicrophoneAccess()
             guard granted else {
                 errorMessage = AudioCaptureError.permissionDenied.localizedDescription
@@ -1070,7 +1120,9 @@ final class AppViewModel: ObservableObject {
             let finalOut = await bridge.finishLiveStream()
 
             self.transcriptText = finalOut.transcript
-            self.telemetry = finalOut.telemetry
+            self.lastRunWasFile = false
+            self.applyIncomingTelemetry(finalOut.telemetry)
+            self.telemetry.asrCpuCurrentPct = 0.0
 
             let normalizedActual = finalOut.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             let exactMatch = (normalizedActual == expected)
@@ -1294,7 +1346,7 @@ final class AppViewModel: ObservableObject {
                     physFootprintMb: out.telemetry.physFootprintMb,
                     asrCpuAvgPct: out.telemetry.asrCpuAvgPct,
                     asrCpuPeakPct: out.telemetry.asrCpuPeakPct,
-                    sysCpuOtherPct: out.telemetry.sysCpuOtherPct,
+                    sysCpuOtherPct: self.telemetry.sysCpuOtherPct,
                     sysLogicalCores: out.telemetry.sysLogicalCores,
                     sysMemUsedGb: out.telemetry.sysMemUsedGb,
                     sysMemTotalGb: out.telemetry.sysMemTotalGb,

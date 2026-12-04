@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0
 
 #include <cairo.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 #include <gtk/gtk.h>
 #include <limits.h>
 #include <math.h>
+#include <pango/pango.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,10 +50,34 @@ constexpr const char *kHfZhZipUrl =
 constexpr const char *kHfEnZipUrl =
     "https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1/resolve/main/VoxNexus-ASR-en-mnn.zip";
 constexpr const char *kCommercialUrl = "https://voxnexus.ai/community-license/register";
-constexpr const char *kLiveSpaceUrl = "https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo";
 
 enum class AsrLang { kZh = 0, kEn = 1 };
 enum class AsrMode { kStreaming = 0, kOffline = 1 };
+
+int GetLinuxLogicalCores() {
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return (n > 0) ? static_cast<int>(n) : 1;
+}
+
+uint64_t MonotonicNs() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+double MonotonicMs() {
+  return static_cast<double>(MonotonicNs()) * 1e-6;
+}
+
+uint64_t ProcessCpuTimeNs() {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) {
+    return 0;
+  }
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
 
 struct TelemetrySnapshot {
   double cold_load_ms = 0.0;
@@ -59,11 +85,30 @@ struct TelemetrySnapshot {
   double decode_ms = 0.0;
   double audio_sec = 0.0;
   double rtf = 0.0;
-  double mem_mb = 0.0;
+
+  // ASR-isolated Memory (excludes GTK3 UI shell & OS RAM)
+  double asr_mem_current_mb = 0.0;
+  double asr_mem_avg_mb = 0.0;
+  double asr_mem_peak_mb = 0.0;
+  double ui_shell_mb = 0.0;
+  double total_proc_mb = 0.0;
   bool mem_is_pss = true;
+
+  // ASR-isolated CPU (0-100% normalized to total logical cores)
+  double asr_cpu_current_pct = 0.0;
+  double asr_cpu_avg_pct = 0.0;
+  double asr_cpu_peak_pct = 0.0;
   double cpu_percent = 0.0;
+
+  // System-wide Load (excluding ASR inference)
+  double sys_cpu_other_pct = 0.0;
+  int sys_logical_cores = GetLinuxLogicalCores();
+  double sys_mem_used_gb = 0.0;
+  double sys_mem_total_gb = 0.0;
+
   int vad_segments = 0;
   bool has_run = false;
+  bool last_run_was_file = false;
 };
 
 struct CaseResult {
@@ -96,13 +141,6 @@ struct CliOptions {
   std::string screenshot_models;
   int threads = 2;
 };
-
-double MonotonicMs() {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<double>(ts.tv_sec) * 1000.0 +
-         static_cast<double>(ts.tv_nsec) * 1e-6;
-}
 
 std::string Iso8601UtcNow() {
   time_t now = time(nullptr);
@@ -140,6 +178,7 @@ bool MkdirRecursive(const std::string &dir_path) {
 }
 
 bool CopyFileBinary(const std::string &src, const std::string &dst) {
+  if (src == dst) return true;
   std::ifstream in(src, std::ios::binary);
   if (!in.is_open()) return false;
   std::ofstream out(dst, std::ios::binary | std::ios::trunc);
@@ -156,6 +195,24 @@ std::string ReadTextFile(const std::string &path) {
   return ss.str();
 }
 
+size_t ReadProcSmallFile(const char *path, char *buf, size_t cap) {
+  if (!buf || cap == 0) return 0;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  size_t total = 0;
+  while (total + 1 < cap) {
+    ssize_t n = read(fd, buf + total, cap - 1 - total);
+    if (n <= 0) break;
+    total += static_cast<size_t>(n);
+  }
+  close(fd);
+  buf[total] = '\0';
+  return total;
+}
+
 std::string TrimString(const std::string &s) {
   size_t b = 0;
   while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
@@ -164,6 +221,13 @@ std::string TrimString(const std::string &s) {
     --e;
   }
   return s.substr(b, e - b);
+}
+
+std::string ToLowerAscii(std::string s) {
+  for (char &c : s) {
+    c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  }
+  return s;
 }
 
 std::string BaseName(const std::string &path) {
@@ -204,55 +268,199 @@ std::string JsonEscape(const std::string &s) {
 // Reads Linux process memory in MiB: prefers Pss from /proc/self/smaps_rollup,
 // falling back to VmRSS from /proc/self/status.
 double ReadLinuxMemoryMb(bool *is_pss_out) {
-  if (is_pss_out) *is_pss_out = true;
-  {
-    std::ifstream f("/proc/self/smaps_rollup");
-    std::string line;
-    while (std::getline(f, line)) {
-      if (line.compare(0, 4, "Pss:") == 0) {
-        long kb = 0;
-        if (sscanf(line.c_str() + 4, "%ld", &kb) == 1 && kb > 0) {
-          return static_cast<double>(kb) / 1024.0;
-        }
+  char buf[4096];
+  if (ReadProcSmallFile("/proc/self/smaps_rollup", buf, sizeof(buf)) > 0) {
+    const char *p = strstr(buf, "Pss:");
+    if (p) {
+      long kb = 0;
+      if (sscanf(p + 4, "%ld", &kb) == 1 && kb > 0) {
+        if (is_pss_out) *is_pss_out = true;
+        return static_cast<double>(kb) / 1024.0;
+      }
+    }
+  }
+  if (ReadProcSmallFile("/proc/self/status", buf, sizeof(buf)) > 0) {
+    const char *p = strstr(buf, "VmRSS:");
+    if (p) {
+      long kb = 0;
+      if (sscanf(p + 6, "%ld", &kb) == 1 && kb > 0) {
+        if (is_pss_out) *is_pss_out = false;
+        return static_cast<double>(kb) / 1024.0;
       }
     }
   }
   if (is_pss_out) *is_pss_out = false;
-  {
-    std::ifstream f("/proc/self/status");
-    std::string line;
-    while (std::getline(f, line)) {
-      if (line.compare(0, 6, "VmRSS:") == 0) {
-        long kb = 0;
-        if (sscanf(line.c_str() + 6, "%ld", &kb) == 1 && kb > 0) {
-          return static_cast<double>(kb) / 1024.0;
-        }
-      }
-    }
-  }
   return 0.0;
 }
 
-// Reads cumulative process CPU time (utime + stime) in milliseconds from /proc/self/stat.
-double ReadProcessCpuTimeMs() {
-  std::ifstream f("/proc/self/stat");
-  std::string content;
-  std::getline(f, content);
-  size_t rparen = content.rfind(')');
-  if (rparen == std::string::npos || rparen + 2 >= content.size()) return 0.0;
-  std::istringstream iss(content.substr(rparen + 2));
-  std::string state;
-  iss >> state;  // field 3
-  unsigned long long dummy = 0;
-  for (int field = 4; field <= 13; ++field) {
-    iss >> dummy;
+// Reads system-wide RAM usage (MemTotal - MemAvailable) in GiB from /proc/meminfo.
+void ReadLinuxSystemMemoryGb(double *out_used_gb, double *out_total_gb) {
+  if (out_used_gb) *out_used_gb = 0.0;
+  if (out_total_gb) *out_total_gb = 0.0;
+
+  char buf[4096];
+  if (ReadProcSmallFile("/proc/meminfo", buf, sizeof(buf)) == 0) return;
+
+  long long mem_total_kb = 0;
+  long long mem_avail_kb = -1;
+  long long mem_free_kb = 0;
+  long long buffers_kb = 0;
+  long long cached_kb = 0;
+
+  const char *line = buf;
+  while (*line) {
+    const char *nl = strchr(line, '\n');
+    if (strncmp(line, "MemTotal:", 9) == 0) {
+      sscanf(line + 9, "%lld", &mem_total_kb);
+    } else if (strncmp(line, "MemAvailable:", 13) == 0) {
+      sscanf(line + 13, "%lld", &mem_avail_kb);
+    } else if (strncmp(line, "MemFree:", 8) == 0) {
+      sscanf(line + 8, "%lld", &mem_free_kb);
+    } else if (strncmp(line, "Buffers:", 8) == 0) {
+      sscanf(line + 8, "%lld", &buffers_kb);
+    } else if (strncmp(line, "Cached:", 7) == 0) {
+      sscanf(line + 7, "%lld", &cached_kb);
+    }
+    if (!nl) break;
+    line = nl + 1;
   }
-  unsigned long long utime = 0, stime = 0;
-  iss >> utime >> stime;  // fields 14 & 15
-  long ticks = sysconf(_SC_CLK_TCK);
-  if (ticks <= 0) ticks = 100;
-  return static_cast<double>(utime + stime) * 1000.0 / static_cast<double>(ticks);
+
+  if (mem_total_kb > 0) {
+    long long avail = (mem_avail_kb >= 0) ? mem_avail_kb : (mem_free_kb + buffers_kb + cached_kb);
+    long long used = std::max<long long>(0, mem_total_kb - avail);
+    if (out_total_gb) *out_total_gb = static_cast<double>(mem_total_kb) / (1024.0 * 1024.0);
+    if (out_used_gb) *out_used_gb = static_cast<double>(used) / (1024.0 * 1024.0);
+  }
 }
+
+// Reads aggregate host CPU ticks from /proc/stat:
+// busy = user + nice + system + irq + softirq + steal; total = busy + idle + iowait.
+void ReadLinuxHostCpuTicks(uint64_t *out_busy, uint64_t *out_total) {
+  if (out_busy) *out_busy = 0;
+  if (out_total) *out_total = 0;
+
+  char buf[1024];
+  if (ReadProcSmallFile("/proc/stat", buf, sizeof(buf)) == 0) return;
+  if (strncmp(buf, "cpu ", 4) != 0) return;
+
+  unsigned long long user = 0, nice_v = 0, sys = 0, idle = 0;
+  unsigned long long iowait = 0, irq = 0, softirq = 0, steal = 0;
+  int n = sscanf(buf + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                 &user, &nice_v, &sys, &idle, &iowait, &irq, &softirq, &steal);
+  if (n >= 4) {
+    uint64_t busy = static_cast<uint64_t>(user + nice_v + sys + irq + softirq + steal);
+    uint64_t total = busy + static_cast<uint64_t>(idle + iowait);
+    if (out_busy) *out_busy = busy;
+    if (out_total) *out_total = total;
+  }
+}
+
+struct PerfFinalizeResult {
+  double cpu_avg_pct = 0.0;
+  double cpu_peak_pct = 0.0;
+  double mem_avg_mb = 0.0;
+  double mem_peak_mb = 0.0;
+  bool has_sys_other = false;
+  double sys_other_cpu_pct = 0.0;
+};
+
+class InferencePerfTracker {
+ public:
+  explicit InferencePerfTracker(double initial_asr_mem_mb)
+      : n_cores_(static_cast<double>(std::max(1, GetLinuxLogicalCores()))),
+        start_wall_ns_(MonotonicNs()),
+        start_proc_cpu_ns_(ProcessCpuTimeNs()),
+        win_start_wall_ns_(start_wall_ns_),
+        win_start_proc_cpu_ns_(start_proc_cpu_ns_),
+        mem_sum_mb_(initial_asr_mem_mb),
+        mem_peak_mb_(initial_asr_mem_mb) {
+    ReadLinuxHostCpuTicks(&start_host_busy_, &start_host_total_);
+  }
+
+  template <typename MemFn>
+  void SampleIfDue(MemFn &&read_asr_mem_mb, uint64_t min_window_ns = 5000000ULL) {
+    uint64_t now_w = MonotonicNs();
+    if (now_w < win_start_wall_ns_ || (now_w - win_start_wall_ns_) < min_window_ns) {
+      return;
+    }
+    uint64_t now_p = ProcessCpuTimeNs();
+    double dt_w = static_cast<double>(now_w - win_start_wall_ns_);
+    double dt_p = static_cast<double>(now_p >= win_start_proc_cpu_ns_
+                                          ? (now_p - win_start_proc_cpu_ns_)
+                                          : 0ULL);
+    double win_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores_)) * 100.0));
+    if (win_pct > cpu_peak_pct_) {
+      cpu_peak_pct_ = win_pct;
+    }
+    double m = read_asr_mem_mb();
+    mem_sum_mb_ += m;
+    ++mem_count_;
+    if (m > mem_peak_mb_) {
+      mem_peak_mb_ = m;
+    }
+    win_start_wall_ns_ = now_w;
+    win_start_proc_cpu_ns_ = now_p;
+  }
+
+  PerfFinalizeResult Finalize(double final_asr_mem_mb) {
+    uint64_t end_w = MonotonicNs();
+    uint64_t end_p = ProcessCpuTimeNs();
+    if (end_w > win_start_wall_ns_ && (end_w - win_start_wall_ns_) >= 2000000ULL) {
+      double dt_w = static_cast<double>(end_w - win_start_wall_ns_);
+      double dt_p = static_cast<double>(end_p >= win_start_proc_cpu_ns_
+                                            ? (end_p - win_start_proc_cpu_ns_)
+                                            : 0ULL);
+      double win_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores_)) * 100.0));
+      if (win_pct > cpu_peak_pct_) {
+        cpu_peak_pct_ = win_pct;
+      }
+    }
+    mem_sum_mb_ += final_asr_mem_mb;
+    ++mem_count_;
+    if (final_asr_mem_mb > mem_peak_mb_) {
+      mem_peak_mb_ = final_asr_mem_mb;
+    }
+
+    double total_dt_w =
+        static_cast<double>(std::max<uint64_t>(1ULL, end_w >= start_wall_ns_ ? (end_w - start_wall_ns_) : 1ULL));
+    double total_dt_p =
+        static_cast<double>(end_p >= start_proc_cpu_ns_ ? (end_p - start_proc_cpu_ns_) : 0ULL);
+    double avg_cpu = std::min(100.0, std::max(0.0, (total_dt_p / (total_dt_w * n_cores_)) * 100.0));
+    double peak_cpu = std::max(cpu_peak_pct_, avg_cpu);
+    double avg_mem = mem_sum_mb_ / static_cast<double>(std::max(1, mem_count_));
+    double peak_mem = std::max(mem_peak_mb_, avg_mem);
+
+    PerfFinalizeResult out;
+    out.cpu_avg_pct = avg_cpu;
+    out.cpu_peak_pct = peak_cpu;
+    out.mem_avg_mb = avg_mem;
+    out.mem_peak_mb = peak_mem;
+
+    uint64_t hb1 = 0, ht1 = 0;
+    ReadLinuxHostCpuTicks(&hb1, &ht1);
+    if (ht1 > start_host_total_) {
+      double db = static_cast<double>(hb1 >= start_host_busy_ ? (hb1 - start_host_busy_) : 0ULL);
+      double dt = static_cast<double>(ht1 - start_host_total_);
+      double host_total_pct = std::min(100.0, std::max(0.0, (db / dt) * 100.0));
+      out.has_sys_other = true;
+      out.sys_other_cpu_pct = std::max(0.0, host_total_pct - avg_cpu);
+    }
+    return out;
+  }
+
+ private:
+  double n_cores_ = 1.0;
+  uint64_t start_wall_ns_ = 0;
+  uint64_t start_proc_cpu_ns_ = 0;
+  uint64_t win_start_wall_ns_ = 0;
+  uint64_t win_start_proc_cpu_ns_ = 0;
+  uint64_t start_host_busy_ = 0;
+  uint64_t start_host_total_ = 0;
+  double cpu_peak_pct_ = 0.0;
+  double mem_sum_mb_ = 0.0;
+  int mem_count_ = 1;
+  double mem_peak_mb_ = 0.0;
+};
 
 // Robust RIFF WAVE reader with automatic mono downmix and linear resampling to 16 kHz.
 bool LoadWavMono16k(const std::string &path, std::vector<float> *out_samples, std::string *err) {
@@ -394,6 +602,12 @@ label {
   color: #A2B2CC;
 }
 
+.cpu-locked {
+  font-size: 11px;
+  font-weight: 700;
+  color: #F59E0B;
+}
+
 .version-pill {
   background-color: #11243E;
   border: 1px solid #1E3A5F;
@@ -429,46 +643,116 @@ label {
   background-color: #131D30;
   border: 1px solid #24344F;
   border-radius: 11px;
-  padding: 12px 14px;
+  padding: 11px 13px;
 }
 
 .metric-card {
   background-color: #131D30;
-  border: 1px solid #24344F;
-  border-radius: 10px;
-  padding: 11px 13px;
-}
-
-.strip-card {
-  background-color: #111A2C;
-  border: 1px solid #1F2E47;
-  border-radius: 8px;
-  padding: 7px 13px;
+  border: 1px solid #2B3D5E;
+  border-radius: 11px;
+  padding: 10px 11px;
 }
 
 .metric-title {
   font-size: 10.5px;
   font-weight: 700;
-  color: #93A5C4;
-  letter-spacing: 0.4px;
+  color: #A2B2CC;
+  letter-spacing: 0.3px;
 }
 
 .metric-value {
   font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
-  font-size: 21px;
+  font-size: 20px;
   font-weight: 700;
   color: #F8FAFC;
 }
 
-.metric-sub {
-  font-size: 11px;
-  color: #7F92B2;
+.metric-primary-cyan {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: #09D5EE;
 }
 
-.dot-cyan { color: #09D5EE; font-size: 11px; }
-.dot-blue { color: #3B82F6; font-size: 11px; }
-.dot-green { color: #10B981; font-size: 11px; }
-.dot-violet { color: #8B5CF6; font-size: 11px; }
+.metric-primary-blue {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: #60A5FA;
+}
+
+.metric-primary-green {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: #34D399;
+}
+
+.metric-primary-violet {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: #A78BFA;
+}
+
+.metric-divider {
+  background-color: #24344F;
+  min-height: 1px;
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+
+.metric-sys {
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #8EA2C2;
+}
+
+.badge-cyan {
+  background-color: #0E293D;
+  border-radius: 9px;
+  padding: 1px 6px;
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #09D5EE;
+}
+
+.badge-blue {
+  background-color: #13284C;
+  border-radius: 9px;
+  padding: 1px 6px;
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #60A5FA;
+}
+
+.badge-green {
+  background-color: #0D2E2A;
+  border-radius: 9px;
+  padding: 1px 6px;
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #34D399;
+}
+
+.badge-violet {
+  background-color: #221B44;
+  border-radius: 9px;
+  padding: 1px 6px;
+  font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #A78BFA;
+}
+
+.dot-cyan { color: #09D5EE; font-size: 10px; }
+.dot-blue { color: #3B82F6; font-size: 10px; }
+.dot-green { color: #10B981; font-size: 10px; }
+.dot-violet { color: #8B5CF6; font-size: 10px; }
 
 .strip-mono {
   font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
@@ -512,16 +796,38 @@ button:hover {
   border-color: #3E5887;
 }
 
+button:disabled {
+  opacity: 0.46;
+  background-image: none;
+  background-color: #131D30;
+  color: #6E81A0;
+  border-color: #1F2D46;
+}
+
 button.lang-active {
   background-image: linear-gradient(to right, #1D2554, #2B2467);
-  border-color: #6366F1;
+  border-color: #09D5EE;
   color: #FFFFFF;
+}
+
+button.lang-active:disabled {
+  background-image: linear-gradient(to right, #182044, #221D52);
+  border-color: #2E6478;
+  color: #9FB0CC;
+  opacity: 0.55;
 }
 
 button.mode-active {
   background-color: #0E2E47;
   border-color: #09D5EE;
   color: #22D3EE;
+}
+
+button.mode-active:disabled {
+  background-color: #0C2336;
+  border-color: #1C6B7D;
+  color: #5FAAC0;
+  opacity: 0.55;
 }
 
 button.thread-btn {
@@ -534,6 +840,13 @@ button.thread-active {
   background-color: #1D4ED8;
   border-color: #3B82F6;
   color: #FFFFFF;
+}
+
+button.thread-active:disabled {
+  background-color: #17368A;
+  border-color: #2B54A3;
+  color: #A8BCE0;
+  opacity: 0.52;
 }
 
 button.btn-primary {
@@ -549,6 +862,13 @@ button.btn-primary:hover {
   color: #08101E;
 }
 
+button.btn-primary:disabled {
+  background-image: none;
+  background-color: #1A2B45;
+  border-color: #2A4266;
+  color: #6E81A0;
+}
+
 button.btn-danger {
   background-image: none;
   background-color: #DC2626;
@@ -556,6 +876,14 @@ button.btn-danger {
   color: #FFFFFF;
   font-weight: 700;
   padding: 9px 14px;
+}
+
+button.btn-danger-soft {
+  background-image: none;
+  background-color: #2C151E;
+  border-color: #7F1D1D;
+  color: #F87171;
+  font-weight: 600;
 }
 
 button.btn-action {
@@ -611,6 +939,22 @@ entry {
 }
 )CSS";
 
+struct MetricCardWidgets {
+  GtkWidget *lbl_title = nullptr;
+  GtkWidget *lbl_badge = nullptr;
+  GtkWidget *lbl_val = nullptr;
+  GtkWidget *lbl_primary = nullptr;
+  GtkWidget *lbl_sys = nullptr;
+};
+
+struct MemoryBreakdown {
+  double asr_mb = 0.0;
+  double ui_shell_mb = 0.0;
+  double total_mb = 0.0;
+  bool is_pss = true;
+  bool is_loaded = false;
+};
+
 class OpenAsrGtkApp {
  public:
   explicit OpenAsrGtkApp(const CliOptions &cli) : cli_(cli), num_threads_(cli.threads) {
@@ -620,9 +964,22 @@ class OpenAsrGtkApp {
     ResolvePaths();
     MkdirRecursive(ModelDir(AsrLang::kZh));
     MkdirRecursive(ModelDir(AsrLang::kEn));
+
+    telemetry_.sys_logical_cores = GetLinuxLogicalCores();
+    ReadLinuxHostCpuTicks(&prev_host_busy_ticks_, &prev_host_total_ticks_);
+    prev_monotonic_ns_ = MonotonicNs();
+    prev_proc_cpu_ns_ = ProcessCpuTimeNs();
+    double used_gb = 0.0, total_gb = 0.0;
+    ReadLinuxSystemMemoryGb(&used_gb, &total_gb);
+    telemetry_.sys_mem_used_gb = used_gb;
+    telemetry_.sys_mem_total_gb = total_gb;
   }
 
   ~OpenAsrGtkApp() {
+    if (sys_timer_id_ != 0) {
+      g_source_remove(sys_timer_id_);
+      sys_timer_id_ = 0;
+    }
     StopLiveMic();
     TeardownEngine();
   }
@@ -643,6 +1000,11 @@ class OpenAsrGtkApp {
     gtk_style_context_add_class(gtk_widget_get_style_context(main_win_), "app-root");
     g_signal_connect(main_win_, "destroy", G_CALLBACK(+[](GtkWidget *, gpointer data) {
                        auto *self = static_cast<OpenAsrGtkApp *>(data);
+                       self->shutting_down_.store(true);
+                       if (self->sys_timer_id_ != 0) {
+                         g_source_remove(self->sys_timer_id_);
+                         self->sys_timer_id_ = 0;
+                       }
                        self->StopLiveMic();
                        gtk_main_quit();
                      }),
@@ -694,13 +1056,13 @@ class OpenAsrGtkApp {
     gtk_widget_set_valign(lbl_model_badge_, GTK_ALIGN_CENTER);
     gtk_box_pack_start(GTK_BOX(hdr_box), lbl_model_badge_, FALSE, FALSE, 0);
 
-    GtkWidget *btn_models = gtk_button_new_with_label("Manage Models");
-    gtk_widget_set_valign(btn_models, GTK_ALIGN_CENTER);
-    g_signal_connect(btn_models, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) {
+    btn_models_ = gtk_button_new_with_label("Manage Models");
+    gtk_widget_set_valign(btn_models_, GTK_ALIGN_CENTER);
+    g_signal_connect(btn_models_, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) {
                        static_cast<OpenAsrGtkApp *>(d)->ShowManageModelsDialog();
                      }),
                      this);
-    gtk_box_pack_start(GTK_BOX(hdr_box), btn_models, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hdr_box), btn_models_, FALSE, FALSE, 0);
 
     GtkWidget *btn_legal = gtk_button_new_with_label("Licenses & Privacy");
     gtk_widget_set_valign(btn_legal, GTK_ALIGN_CENTER);
@@ -748,9 +1110,9 @@ class OpenAsrGtkApp {
     gtk_box_pack_start(GTK_BOX(mode_pair), btn_mode_offline_, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(mode_row), mode_pair, TRUE, TRUE, 0);
 
-    GtkWidget *cpu_lbl = gtk_label_new("CPU:");
-    gtk_style_context_add_class(gtk_widget_get_style_context(cpu_lbl), "subtitle-main");
-    gtk_box_pack_start(GTK_BOX(mode_row), cpu_lbl, FALSE, FALSE, 2);
+    lbl_cpu_caption_ = gtk_label_new("CPU:");
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl_cpu_caption_), "subtitle-main");
+    gtk_box_pack_start(GTK_BOX(mode_row), lbl_cpu_caption_, FALSE, FALSE, 2);
 
     const int thread_vals[3] = {1, 2, 4};
     for (int i = 0; i < 3; ++i) {
@@ -798,35 +1160,21 @@ class OpenAsrGtkApp {
     gtk_box_pack_start(GTK_BOX(act_card), btn_sample_, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(act_card), btn_wav_, TRUE, TRUE, 0);
 
-    // 4. 4-Metric Telemetry Grid
+    // 4. 4-Metric Isolated ASR vs System Load Telemetry HUD (Matches macOS dc2bb75)
     GtkWidget *hud_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_box_set_homogeneous(GTK_BOX(hud_row), TRUE);
     gtk_box_pack_start(GTK_BOX(root_vbox), hud_row, FALSE, FALSE, 0);
 
-    hud_row_add(hud_row, "RTF", "dot-cyan", "--", "compute / audio",
-                &lbl_rtf_title_, &lbl_rtf_val_, &lbl_rtf_sub_);
-    hud_row_add(hud_row, "FIRST TOKEN (TTFT)", "dot-blue", "--", "Streaming Response",
-                &lbl_ttft_title_, &lbl_ttft_val_, &lbl_ttft_sub_);
-    hud_row_add(hud_row, "MEMORY (PSS)", "dot-green", "--", "Linux smaps Pss",
-                &lbl_mem_title_, &lbl_mem_val_, &lbl_mem_sub_);
-    hud_row_add(hud_row, "CPU LOAD %", "dot-violet", "--", "2-Thread Engine",
-                &lbl_cpu_title_, &lbl_cpu_val_, &lbl_cpu_sub_);
+    CreateMetricCard(hud_row, "RTF", "badge-cyan", "dot-cyan", "metric-primary-cyan",
+                     &card_rtf_);
+    CreateMetricCard(hud_row, "FIRST TOKEN (TTFT)", "badge-blue", "dot-blue",
+                     "metric-primary-blue", &card_lat_);
+    CreateMetricCard(hud_row, "ASR MEMORY", "badge-green", "dot-green",
+                     "metric-primary-green", &card_mem_);
+    CreateMetricCard(hud_row, "ASR CPU LOAD", "badge-violet", "dot-violet",
+                     "metric-primary-violet", &card_cpu_);
 
-    // 5. Summary Strip
-    GtkWidget *strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_style_context_add_class(gtk_widget_get_style_context(strip), "strip-card");
-    lbl_strip_left_ =
-        gtk_label_new("Cold Load: --  \xC2\xB7  Audio: 0.00 s  \xC2\xB7  Compute: --");
-    gtk_style_context_add_class(gtk_widget_get_style_context(lbl_strip_left_), "strip-mono");
-    lbl_strip_vad_ = gtk_label_new("Silero VAD: 0 seg");
-    gtk_style_context_add_class(gtk_widget_get_style_context(lbl_strip_vad_), "strip-vad");
-    gtk_box_pack_start(GTK_BOX(strip), lbl_strip_left_, FALSE, FALSE, 0);
-    GtkWidget *strip_sp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_box_pack_start(GTK_BOX(strip), strip_sp, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(strip), lbl_strip_vad_, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(root_vbox), strip, FALSE, FALSE, 0);
-
-    // 6. Transcript Output Card
+    // 5. Transcript Output Card
     GtkWidget *tx_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_style_context_add_class(gtk_widget_get_style_context(tx_card), "card");
     gtk_box_pack_start(GTK_BOX(root_vbox), tx_card, TRUE, TRUE, 0);
@@ -834,7 +1182,7 @@ class OpenAsrGtkApp {
     GtkWidget *tx_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *lbl_tx_title = gtk_label_new("TRANSCRIPT OUTPUT");
     gtk_style_context_add_class(gtk_widget_get_style_context(lbl_tx_title), "metric-title");
-    lbl_tx_source_ = gtk_label_new("Idle \xC2\xB7 Ready");
+    lbl_tx_source_ = gtk_label_new("Idle");
     gtk_style_context_add_class(gtk_widget_get_style_context(lbl_tx_source_), "source-pill");
     gtk_box_pack_start(GTK_BOX(tx_hdr), lbl_tx_title, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(tx_hdr), lbl_tx_source_, FALSE, FALSE, 0);
@@ -871,67 +1219,242 @@ class OpenAsrGtkApp {
     gtk_container_add(GTK_CONTAINER(scroll), txt_view_);
     gtk_box_pack_start(GTK_BOX(tx_card), scroll, TRUE, TRUE, 0);
 
-    // 7. Footer Status Strip
+    // 6. Footer Status Strip
     GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     lbl_footer_left_ = gtk_label_new("\xE2\x97\x8F Ready for local inference");
+    gtk_label_set_ellipsize(GTK_LABEL(lbl_footer_left_), PANGO_ELLIPSIZE_END);
     gtk_style_context_add_class(gtk_widget_get_style_context(lbl_footer_left_), "footer-text");
     GtkWidget *lbl_footer_right = gtk_label_new("100% Local \xC2\xB7 Zero Cloud Upload");
     gtk_style_context_add_class(gtk_widget_get_style_context(lbl_footer_right), "footer-text");
-    gtk_box_pack_start(GTK_BOX(footer), lbl_footer_left_, FALSE, FALSE, 0);
-    GtkWidget *f_sp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_box_pack_start(GTK_BOX(footer), f_sp, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(footer), lbl_footer_left_, TRUE, TRUE, 0);
+    gtk_widget_set_halign(lbl_footer_left_, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(footer), lbl_footer_right, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root_vbox), footer, FALSE, FALSE, 0);
 
-    RefreshUiControls();
-    SetTranscriptPlaceholder();
     gtk_widget_show_all(main_win_);
     gtk_window_move(GTK_WINDOW(main_win_), 40, 30);
 
-    if (!cli_.import_zip_zh.empty() || !cli_.import_zip_en.empty() ||
+    // Record GTK3 UI shell baseline after initial widget realization (before model load)
+    bool is_pss = true;
+    RecordUiBaselineIfUnloaded(ReadLinuxMemoryMb(&is_pss));
+    RefreshSystemMemorySnapshot();
+    RefreshUiControls();
+    SetTranscriptPlaceholder();
+
+    sys_timer_id_ = g_timeout_add(1000, +[](gpointer d) -> gboolean {
+      auto *self = static_cast<OpenAsrGtkApp *>(d);
+      if (self->shutting_down_.load()) return G_SOURCE_REMOVE;
+      self->PollSystemTelemetryTick();
+      return G_SOURCE_CONTINUE;
+    }, this);
+
+    bool has_cli_automation =
+        !cli_.import_zip_zh.empty() || !cli_.import_zip_en.empty() ||
         !cli_.autorun.empty() || !cli_.screenshot_main.empty() ||
-        !cli_.screenshot_models.empty()) {
+        !cli_.screenshot_models.empty();
+    if (has_cli_automation) {
       g_timeout_add(200, +[](gpointer d) -> gboolean {
         static_cast<OpenAsrGtkApp *>(d)->RunCliAutomation();
+        return G_SOURCE_REMOVE;
+      }, this);
+    } else {
+      g_timeout_add(150, +[](gpointer d) -> gboolean {
+        auto *self = static_cast<OpenAsrGtkApp *>(d);
+        if (!self->shutting_down_.load()) {
+          bool pss = true;
+          self->RecordUiBaselineIfUnloaded(ReadLinuxMemoryMb(&pss));
+          self->PreloadActiveModelAsync();
+        }
         return G_SOURCE_REMOVE;
       }, this);
     }
   }
 
+  int exit_code() const { return exit_code_; }
+
  private:
-  static void hud_row_add(GtkWidget *parent,
-                          const char *title,
-                          const char *dot_cls,
-                          const char *init_val,
-                          const char *sub,
-                          GtkWidget **out_title,
-                          GtkWidget **out_val,
-                          GtkWidget **out_sub) {
-    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+  static void CreateMetricCard(GtkWidget *parent,
+                               const char *title,
+                               const char *badge_cls,
+                               const char *dot_cls,
+                               const char *primary_cls,
+                               MetricCardWidgets *out) {
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_style_context_add_class(gtk_widget_get_style_context(card), "metric-card");
 
-    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    *out_title = gtk_label_new(title);
-    gtk_style_context_add_class(gtk_widget_get_style_context(*out_title), "metric-title");
+    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    out->lbl_title = gtk_label_new(title);
+    gtk_style_context_add_class(gtk_widget_get_style_context(out->lbl_title), "metric-title");
+    gtk_label_set_ellipsize(GTK_LABEL(out->lbl_title), PANGO_ELLIPSIZE_END);
+
+    out->lbl_badge = gtk_label_new("");
+    gtk_style_context_add_class(gtk_widget_get_style_context(out->lbl_badge), badge_cls);
+    gtk_widget_set_no_show_all(out->lbl_badge, TRUE);
+
     GtkWidget *dot = gtk_label_new("\xE2\x97\x8F");
     gtk_style_context_add_class(gtk_widget_get_style_context(dot), dot_cls);
-    gtk_box_pack_start(GTK_BOX(top), *out_title, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(top), out->lbl_title, FALSE, FALSE, 0);
     GtkWidget *sp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_box_pack_start(GTK_BOX(top), sp, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(top), out->lbl_badge, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(top), dot, FALSE, FALSE, 0);
 
-    *out_val = gtk_label_new(init_val);
-    gtk_widget_set_halign(*out_val, GTK_ALIGN_START);
-    gtk_style_context_add_class(gtk_widget_get_style_context(*out_val), "metric-value");
+    out->lbl_val = gtk_label_new("0.0000");
+    gtk_widget_set_halign(out->lbl_val, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(out->lbl_val), PANGO_ELLIPSIZE_END);
+    gtk_style_context_add_class(gtk_widget_get_style_context(out->lbl_val), "metric-value");
 
-    *out_sub = gtk_label_new(sub);
-    gtk_widget_set_halign(*out_sub, GTK_ALIGN_START);
-    gtk_style_context_add_class(gtk_widget_get_style_context(*out_sub), "metric-sub");
+    out->lbl_primary = gtk_label_new("");
+    gtk_widget_set_halign(out->lbl_primary, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(out->lbl_primary), PANGO_ELLIPSIZE_END);
+    gtk_style_context_add_class(gtk_widget_get_style_context(out->lbl_primary), primary_cls);
+
+    GtkWidget *sep = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(sep), "metric-divider");
+
+    out->lbl_sys = gtk_label_new("");
+    gtk_widget_set_halign(out->lbl_sys, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(out->lbl_sys), PANGO_ELLIPSIZE_END);
+    gtk_style_context_add_class(gtk_widget_get_style_context(out->lbl_sys), "metric-sys");
 
     gtk_box_pack_start(GTK_BOX(card), top, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card), *out_val, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card), *out_sub, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), out->lbl_val, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), out->lbl_primary, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), sep, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), out->lbl_sys, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(parent), card, TRUE, TRUE, 0);
+  }
+
+  bool IsConfigLocked() const {
+    return mic_running_.load() || busy_.load();
+  }
+
+  GtkWindow *ActiveTransientParent() const {
+    if (models_win_ && gtk_widget_get_visible(models_win_)) {
+      return GTK_WINDOW(models_win_);
+    }
+    return GTK_WINDOW(main_win_);
+  }
+
+  void RecordUiBaselineIfUnloaded(double proc_mb) {
+    if (proc_mb <= 0.0 || engine_loaded_.load()) return;
+    double cur = ui_shell_mb_.load();
+    if (cur <= 0.0 || proc_mb < cur) {
+      ui_shell_mb_.store(proc_mb);
+    }
+  }
+
+  MemoryBreakdown CurrentMemoryBreakdown() const {
+    bool is_pss = true;
+    double total = ReadLinuxMemoryMb(&is_pss);
+    double base = ui_shell_mb_.load();
+    if (!engine_loaded_.load()) {
+      double shell = (base > 0.0) ? std::min(base, total) : total;
+      return {0.0, shell, total, is_pss, false};
+    }
+    double shell = (base > 0.0) ? std::min(base, total) : 0.0;
+    double asr = std::max(0.0, total - shell);
+    return {asr, shell, total, is_pss, true};
+  }
+
+  void RefreshSystemMemorySnapshot() {
+    MemoryBreakdown mem = CurrentMemoryBreakdown();
+    double used_gb = 0.0, total_gb = 0.0;
+    ReadLinuxSystemMemoryGb(&used_gb, &total_gb);
+    telemetry_.asr_mem_current_mb = mem.asr_mb;
+    telemetry_.ui_shell_mb = mem.ui_shell_mb;
+    telemetry_.total_proc_mb = mem.total_mb;
+    telemetry_.mem_is_pss = mem.is_pss;
+    telemetry_.sys_mem_used_gb = std::max(0.0, used_gb - mem.asr_mb / 1024.0);
+    telemetry_.sys_mem_total_gb = total_gb;
+    telemetry_.sys_logical_cores = GetLinuxLogicalCores();
+  }
+
+  void PollSystemTelemetryTick() {
+    const double n_cores = static_cast<double>(std::max(1, GetLinuxLogicalCores()));
+    uint64_t hb = 0, ht = 0;
+    ReadLinuxHostCpuTicks(&hb, &ht);
+    uint64_t now_w = MonotonicNs();
+    uint64_t now_p = ProcessCpuTimeNs();
+
+    double proc_all_pct = 0.0;
+    if (now_w > prev_monotonic_ns_) {
+      double dt_w = static_cast<double>(now_w - prev_monotonic_ns_);
+      double dt_p = static_cast<double>(now_p >= prev_proc_cpu_ns_ ? (now_p - prev_proc_cpu_ns_) : 0ULL);
+      proc_all_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores)) * 100.0));
+    }
+    if (ht > prev_host_total_ticks_) {
+      double db = static_cast<double>(hb >= prev_host_busy_ticks_ ? (hb - prev_host_busy_ticks_) : 0ULL);
+      double dt = static_cast<double>(ht - prev_host_total_ticks_);
+      double host_total_pct = std::min(100.0, std::max(0.0, (db / dt) * 100.0));
+      latest_sys_cpu_other_pct_ = std::max(0.0, host_total_pct - proc_all_pct);
+    }
+    prev_host_busy_ticks_ = hb;
+    prev_host_total_ticks_ = ht;
+    prev_monotonic_ns_ = now_w;
+    prev_proc_cpu_ns_ = now_p;
+
+    telemetry_.sys_cpu_other_pct = latest_sys_cpu_other_pct_;
+    RefreshSystemMemorySnapshot();
+    if (!mic_running_.load() && !busy_.load()) {
+      telemetry_.asr_cpu_current_pct = 0.0;
+    }
+    RefreshTelemetryHud();
+  }
+
+  void ResetRunTelemetryForConfigChange() {
+    telemetry_.first_token_ms = 0.0;
+    telemetry_.decode_ms = 0.0;
+    telemetry_.audio_sec = 0.0;
+    telemetry_.rtf = 0.0;
+    telemetry_.asr_cpu_current_pct = 0.0;
+    telemetry_.asr_cpu_avg_pct = 0.0;
+    telemetry_.asr_cpu_peak_pct = 0.0;
+    telemetry_.cpu_percent = 0.0;
+    telemetry_.asr_mem_avg_mb = 0.0;
+    telemetry_.asr_mem_peak_mb = 0.0;
+    telemetry_.vad_segments = 0;
+    telemetry_.has_run = false;
+    telemetry_.last_run_was_file = false;
+    if (lbl_tx_source_) {
+      gtk_label_set_text(GTK_LABEL(lbl_tx_source_), "Idle");
+    }
+    RefreshSystemMemorySnapshot();
+  }
+
+  void PreloadActiveModelAsync() {
+    if (IsConfigLocked()) return;
+    ModelStatus st = QueryModelStatus(selected_lang_);
+    if (!st.installed) {
+      RefreshSystemMemorySnapshot();
+      RefreshUiControls();
+      return;
+    }
+    AsrLang lang = selected_lang_;
+    int threads = num_threads_;
+    std::thread([this, lang, threads]() {
+      std::string err;
+      bool ok = EnsureEngineLoaded(lang, threads, &err);
+      double load_ms = last_cold_load_ms_;
+      PostToMain([this, ok, lang, threads, load_ms, err]() {
+        if (shutting_down_.load()) return;
+        if (ok) {
+          telemetry_.cold_load_ms = load_ms;
+          RefreshSystemMemorySnapshot();
+          RefreshTelemetryHud();
+          if (!IsConfigLocked()) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "Loaded %s (%dT) in %.1f ms.",
+                     lang == AsrLang::kZh ? "VoxNexus-ASR-zh-28M-v1" : "VoxNexus-ASR-en-24M-v1",
+                     threads, load_ms);
+            SetFooterStatus(msg, true);
+          }
+        } else if (!err.empty()) {
+          SetFooterStatus(err, false);
+        }
+      });
+    }).detach();
   }
 
   void ResolvePaths() {
@@ -1026,7 +1549,26 @@ class OpenAsrGtkApp {
     }
   }
 
+  static std::string CanonicalModelFilename(const std::string &name) {
+    std::string lower = ToLowerAscii(name);
+    if (lower.size() >= 4 && lower.rfind(".mnn") == lower.size() - 4) {
+      if (lower.find("encoder") == 0) return "encoder.mnn";
+      if (lower.find("decoder") == 0) return "decoder.mnn";
+      if (lower.find("joiner") == 0) return "joiner.mnn";
+    }
+    if (lower.size() >= 4 && lower.rfind(".txt") == lower.size() - 4) {
+      if (lower.find("tokens") == 0) return "tokens.txt";
+    }
+    if (lower == "license" || lower == "license.txt") return "LICENSE";
+    if (lower == "notice" || lower == "notice.txt") return "NOTICE";
+    return "";
+  }
+
   bool ImportZipForLang(AsrLang lang, const std::string &zip_path, std::string *msg) {
+    if (IsConfigLocked()) {
+      if (msg) *msg = "Stop recording or wait for transcription to finish before modifying models.";
+      return false;
+    }
     std::string dst = ModelDir(lang);
     MkdirRecursive(dst);
     char err_buf[512];
@@ -1055,6 +1597,10 @@ class OpenAsrGtkApp {
   }
 
   bool ImportFolderForLang(AsrLang lang, const std::string &src_dir, std::string *msg) {
+    if (IsConfigLocked()) {
+      if (msg) *msg = "Stop recording or wait for transcription to finish before modifying models.";
+      return false;
+    }
     DIR *d = opendir(src_dir.c_str());
     if (!d) {
       if (msg) *msg = "Cannot open selected directory: " + src_dir;
@@ -1065,39 +1611,126 @@ class OpenAsrGtkApp {
     struct dirent *ent = nullptr;
     while ((ent = readdir(d)) != nullptr) {
       std::string name = ent->d_name;
-      std::string lower = name;
-      std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-      std::string target;
-      if (lower.find("encoder") == 0 && lower.rfind(".mnn") == lower.size() - 4) {
-        target = "encoder.mnn";
-      } else if (lower.find("decoder") == 0 && lower.rfind(".mnn") == lower.size() - 4) {
-        target = "decoder.mnn";
-      } else if (lower.find("joiner") == 0 && lower.rfind(".mnn") == lower.size() - 4) {
-        target = "joiner.mnn";
-      } else if (lower.find("tokens") == 0 && lower.rfind(".txt") == lower.size() - 4) {
-        target = "tokens.txt";
-      } else if (lower == "license" || lower == "license.txt") {
-        target = "LICENSE";
-      } else if (lower == "notice" || lower == "notice.txt") {
-        target = "NOTICE";
-      }
+      if (name == "." || name == "..") continue;
+      std::string target = CanonicalModelFilename(name);
       if (!target.empty()) {
         CopyFileBinary(src_dir + "/" + name, dst + "/" + target);
       }
     }
     closedir(d);
-    EnsureCompanionLegalFiles(lang);
     ModelStatus st = QueryModelStatus(lang);
     if (!st.installed) {
-      if (msg) *msg = "Selected folder is missing required .mnn or tokens.txt files.";
+      if (msg) *msg = "Selected folder is missing required encoder/decoder/joiner .mnn or tokens.txt files.";
       return false;
     }
+    EnsureCompanionLegalFiles(lang);
+    st = QueryModelStatus(lang);
     if (loaded_lang_ == lang) TeardownEngine();
     if (msg) *msg = "Imported model folder into " + dst;
     return true;
   }
 
+  void ScanSingleDropSubdir(AsrLang lang) {
+    std::string dir = ModelDir(lang);
+    MkdirRecursive(dir);
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    std::vector<std::string> zips;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(d)) != nullptr) {
+      std::string name = ent->d_name;
+      if (name == "." || name == "..") continue;
+      std::string lower = ToLowerAscii(name);
+      if (lower.size() > 4 && lower.rfind(".zip") == lower.size() - 4 && lower[0] != '.') {
+        zips.push_back(dir + "/" + name);
+        continue;
+      }
+      std::string canon = CanonicalModelFilename(name);
+      if (!canon.empty() && canon != name) {
+        CopyFileBinary(dir + "/" + name, dir + "/" + canon);
+      }
+    }
+    closedir(d);
+    for (const auto &zp : zips) {
+      char err_buf[256];
+      vn_extract_zip_archive(zp.c_str(), dir.c_str(), err_buf, sizeof(err_buf));
+    }
+    if (QueryModelStatus(lang).installed) {
+      EnsureCompanionLegalFiles(lang);
+    }
+  }
+
+  void ScanLocalDropFolders(std::string *out_msg) {
+    if (IsConfigLocked()) {
+      if (out_msg) *out_msg = "Cannot scan/reload models while inference is active.";
+      return;
+    }
+    MkdirRecursive(model_root_);
+    DIR *root_d = opendir(model_root_.c_str());
+    if (root_d) {
+      struct dirent *ent = nullptr;
+      while ((ent = readdir(root_d)) != nullptr) {
+        std::string name = ent->d_name;
+        std::string lower = ToLowerAscii(name);
+        if (lower.size() > 4 && lower.rfind(".zip") == lower.size() - 4 && lower[0] != '.') {
+          std::string full = model_root_ + "/" + name;
+          char err_buf[256];
+          if (lower.find("zh") != std::string::npos) {
+            vn_extract_zip_archive(full.c_str(), ModelDir(AsrLang::kZh).c_str(), err_buf, sizeof(err_buf));
+          } else if (lower.find("en") != std::string::npos) {
+            vn_extract_zip_archive(full.c_str(), ModelDir(AsrLang::kEn).c_str(), err_buf, sizeof(err_buf));
+          }
+        }
+      }
+      closedir(root_d);
+    }
+    ScanSingleDropSubdir(AsrLang::kZh);
+    ScanSingleDropSubdir(AsrLang::kEn);
+
+    ModelStatus z = QueryModelStatus(AsrLang::kZh);
+    ModelStatus e = QueryModelStatus(AsrLang::kEn);
+    if (out_msg) {
+      std::ostringstream oss;
+      oss << "Scanned " << model_root_ << " \xC2\xB7 ZH: "
+          << (z.installed ? "Ready" : "Missing")
+          << " \xC2\xB7 EN: " << (e.installed ? "Ready" : "Missing");
+      *out_msg = oss.str();
+    }
+    if (QueryModelStatus(selected_lang_).installed) {
+      PreloadActiveModelAsync();
+    }
+  }
+
+  bool ClearInstalledModels(std::string *out_msg) {
+    if (IsConfigLocked()) {
+      if (out_msg) *out_msg = "Stop recording or wait for transcription to complete before clearing models.";
+      return false;
+    }
+    TeardownEngine();
+    const AsrLang langs[2] = {AsrLang::kZh, AsrLang::kEn};
+    const char *files[6] = {"encoder.mnn", "decoder.mnn", "joiner.mnn", "tokens.txt", "LICENSE", "NOTICE"};
+    for (AsrLang l : langs) {
+      std::string dir = ModelDir(l);
+      for (const char *f : files) {
+        unlink((dir + "/" + f).c_str());
+      }
+    }
+    ResetRunTelemetryForConfigChange();
+    telemetry_.cold_load_ms = 0.0;
+    SetTranscriptPlaceholder();
+    RefreshUiControls();
+    if (out_msg) {
+      *out_msg = "Cleared installed ASR weights from " + model_root_ + "/{zh,en}.";
+    }
+    SetFooterStatus("Cleared local ASR model weights.", true);
+    return true;
+  }
+
   bool DownloadWithHfToken(AsrLang lang, const std::string &raw_token, std::string *msg) {
+    if (IsConfigLocked()) {
+      if (msg) *msg = "Stop recording or wait for transcription to finish before downloading models.";
+      return false;
+    }
     std::string token = TrimString(raw_token);
     if (token.empty()) {
       const char *env_tok = getenv("HF_TOKEN");
@@ -1198,13 +1831,41 @@ class OpenAsrGtkApp {
       return true;
     }
 
+    const bool was_unloaded = (recognizer_ == nullptr);
     TeardownEngineLocked();
+    if (was_unloaded && ui_shell_mb_.load() <= 0.0) {
+      bool is_pss = true;
+      ui_shell_mb_.store(ReadLinuxMemoryMb(&is_pss));
+    }
 
     std::string enc = st.dir_path + "/encoder.mnn";
     std::string dec = st.dir_path + "/decoder.mnn";
     std::string joi = st.dir_path + "/joiner.mnn";
     std::string tok = st.dir_path + "/tokens.txt";
     vad_path_ = FindResource("silero_vad.mnn");
+
+    // Pre-size MNN 3.6.2 singleton ThreadPool to >= 4 threads once per process
+    // AFTER ui_shell_mb_ is locked in, so interactive 2T -> 4T switching scales cleanly.
+    if (!mnn_pool_warmed_ && !vad_path_.empty()) {
+      SherpaMnnVadModelConfig warm_vcfg;
+      memset(&warm_vcfg, 0, sizeof(warm_vcfg));
+      warm_vcfg.silero_vad.model = vad_path_.c_str();
+      warm_vcfg.silero_vad.threshold = 0.5f;
+      warm_vcfg.silero_vad.min_silence_duration = 0.25f;
+      warm_vcfg.silero_vad.min_speech_duration = 0.15f;
+      warm_vcfg.silero_vad.window_size = 512;
+      warm_vcfg.silero_vad.max_speech_duration = 20.0f;
+      warm_vcfg.sample_rate = 16000;
+      warm_vcfg.num_threads = std::max(threads, 4);
+      warm_vcfg.provider = "cpu";
+      warm_vcfg.debug = 0;
+      const SherpaMnnVoiceActivityDetector *warm_vad =
+          SherpaMnnCreateVoiceActivityDetector(&warm_vcfg, 1.0f);
+      if (warm_vad) {
+        SherpaMnnDestroyVoiceActivityDetector(warm_vad);
+      }
+      mnn_pool_warmed_ = true;
+    }
 
     float penalty = vn_infer_blank_penalty(tok.c_str());
     if (penalty <= 0.0f && lang == AsrLang::kZh) {
@@ -1247,6 +1908,7 @@ class OpenAsrGtkApp {
     loaded_lang_ = lang;
     loaded_threads_ = threads;
     loaded_dir_ = st.dir_path;
+    engine_loaded_.store(true);
     return true;
   }
 
@@ -1276,6 +1938,16 @@ class OpenAsrGtkApp {
     return txt;
   }
 
+  static std::string JoinUtterances(const std::vector<std::string> &parts, AsrLang lang) {
+    const char *sep = (lang == AsrLang::kZh) ? "" : " ";
+    std::ostringstream oss;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) oss << sep;
+      oss << parts[i];
+    }
+    return oss.str();
+  }
+
   void TeardownEngine() {
     std::lock_guard<std::mutex> lk(engine_mu_);
     TeardownEngineLocked();
@@ -1290,6 +1962,7 @@ class OpenAsrGtkApp {
       SherpaMnnDestroyOnlineRecognizer(recognizer_);
       recognizer_ = nullptr;
     }
+    engine_loaded_.store(false);
     loaded_dir_.clear();
     loaded_threads_ = 0;
   }
@@ -1313,10 +1986,11 @@ class OpenAsrGtkApp {
     std::lock_guard<std::mutex> lk(engine_mu_);
     const double audio_sec = static_cast<double>(samples.size()) / 16000.0;
     const double audio_ms = audio_sec * 1000.0;
-    const std::vector<float> tail_zeros(24000, 0.0f);
+    const std::vector<float> endpoint_tail_zeros(9600, 0.0f);
+    const std::vector<float> final_tail_zeros(24000, 0.0f);
 
-    const double wall_t0 = MonotonicMs();
-    const double cpu_t0 = ReadProcessCpuTimeMs();
+    MemoryBreakdown init_mem = CurrentMemoryBreakdown();
+    InferencePerfTracker perf(init_mem.asr_mb);
 
     if (mode == AsrMode::kStreaming) {
       if (stream_vad_) SherpaMnnVoiceActivityDetectorReset(stream_vad_);
@@ -1326,15 +2000,18 @@ class OpenAsrGtkApp {
       double compute_ms = 0.0;
       double ttft_ms = -1.0;
       int vad_segs = 0;
+      bool has_speech_since_reset = false;
 
       const size_t chunk = 960;  // 60 ms @ 16 kHz
       for (size_t pos = 0; pos < samples.size(); pos += chunk) {
         size_t n = std::min(chunk, samples.size() - pos);
         double c0 = MonotonicMs();
+        bool vad_det = false;
         bool vad_ep = false;
         if (stream_vad_) {
           SherpaMnnVoiceActivityDetectorAcceptWaveform(
               stream_vad_, samples.data() + pos, static_cast<int32_t>(n));
+          vad_det = SherpaMnnVoiceActivityDetectorDetected(stream_vad_) != 0;
           while (SherpaMnnVoiceActivityDetectorEmpty(stream_vad_) == 0) {
             const SherpaMnnSpeechSegment *seg = SherpaMnnVoiceActivityDetectorFront(stream_vad_);
             if (seg) SherpaMnnDestroySpeechSegment(seg);
@@ -1343,23 +2020,50 @@ class OpenAsrGtkApp {
             ++vad_segs;
           }
         }
+        if (vad_det || vad_ep) {
+          has_speech_since_reset = true;
+        }
         SherpaMnnOnlineStreamAcceptWaveform(
             stream, 16000, samples.data() + pos, static_cast<int32_t>(n));
         while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
           SherpaMnnDecodeOnlineStream(recognizer_, stream);
         }
         std::string cur = ReadStreamText(recognizer_, stream);
-        compute_ms += (MonotonicMs() - c0);
         if (!cur.empty() && ttft_ms < 0.0) {
-          ttft_ms = compute_ms;
+          ttft_ms = compute_ms + (MonotonicMs() - c0);
         }
         partial = cur;
+
         bool rec_ep = SherpaMnnOnlineStreamIsEndpoint(recognizer_, stream) != 0;
-        if ((rec_ep || vad_ep) && !partial.empty()) {
-          finalized.push_back(partial);
-          partial.clear();
-          SherpaMnnOnlineStreamReset(recognizer_, stream);
+        if (vad_ep && (!partial.empty() ||
+                       SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0 ||
+                       has_speech_since_reset)) {
+          SherpaMnnOnlineStreamAcceptWaveform(
+              stream, 16000, endpoint_tail_zeros.data(),
+              static_cast<int32_t>(endpoint_tail_zeros.size()));
+          while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
+            SherpaMnnDecodeOnlineStream(recognizer_, stream);
+          }
+          cur = ReadStreamText(recognizer_, stream);
+          if (!cur.empty() && ttft_ms < 0.0) {
+            ttft_ms = compute_ms + (MonotonicMs() - c0);
+          }
+          partial = cur;
         }
+
+        compute_ms += (MonotonicMs() - c0);
+        if (rec_ep || vad_ep) {
+          if (!partial.empty()) {
+            finalized.push_back(partial);
+            partial.clear();
+          }
+          if (!finalized.empty() || vad_ep) {
+            SherpaMnnOnlineStreamReset(recognizer_, stream);
+            has_speech_since_reset = false;
+          }
+        }
+
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
       }
 
       double f0 = MonotonicMs();
@@ -1373,10 +2077,11 @@ class OpenAsrGtkApp {
         }
       }
       SherpaMnnOnlineStreamAcceptWaveform(
-          stream, 16000, tail_zeros.data(), static_cast<int32_t>(tail_zeros.size()));
+          stream, 16000, final_tail_zeros.data(), static_cast<int32_t>(final_tail_zeros.size()));
       SherpaMnnOnlineStreamInputFinished(stream);
       while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
         SherpaMnnDecodeOnlineStream(recognizer_, stream);
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
       }
       std::string tail_txt = ReadStreamText(recognizer_, stream);
       compute_ms += (MonotonicMs() - f0);
@@ -1386,31 +2091,40 @@ class OpenAsrGtkApp {
       }
       SherpaMnnDestroyOnlineStream(stream);
 
-      std::ostringstream joined;
-      for (size_t i = 0; i < finalized.size(); ++i) {
-        if (i > 0) joined << " ";
-        joined << finalized[i];
-      }
-      *out_text = joined.str();
+      *out_text = JoinUtterances(finalized, lang);
 
-      const double wall_elapsed = std::max(1.0, MonotonicMs() - wall_t0);
-      const double cpu_delta = std::max(0.0, ReadProcessCpuTimeMs() - cpu_t0);
-      bool is_pss = true;
-      double mem_mb = ReadLinuxMemoryMb(&is_pss);
+      MemoryBreakdown end_mem = CurrentMemoryBreakdown();
+      PerfFinalizeResult stats = perf.Finalize(end_mem.asr_mb);
+      double sys_used_gb = 0.0, sys_total_gb = 0.0;
+      ReadLinuxSystemMemoryGb(&sys_used_gb, &sys_total_gb);
 
       out_tel->cold_load_ms = last_cold_load_ms_;
       out_tel->first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
       out_tel->decode_ms = compute_ms;
       out_tel->audio_sec = audio_sec;
       out_tel->rtf = (audio_ms > 0.0) ? (compute_ms / audio_ms) : 0.0;
-      out_tel->mem_mb = mem_mb;
-      out_tel->mem_is_pss = is_pss;
-      out_tel->cpu_percent = (cpu_delta / wall_elapsed) * 100.0;
+      out_tel->asr_mem_current_mb = end_mem.asr_mb;
+      out_tel->asr_mem_avg_mb = stats.mem_avg_mb;
+      out_tel->asr_mem_peak_mb = stats.mem_peak_mb;
+      out_tel->ui_shell_mb = end_mem.ui_shell_mb;
+      out_tel->total_proc_mb = end_mem.total_mb;
+      out_tel->mem_is_pss = end_mem.is_pss;
+      out_tel->asr_cpu_current_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_avg_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_peak_pct = stats.cpu_peak_pct;
+      out_tel->cpu_percent = stats.cpu_avg_pct;
+      out_tel->sys_cpu_other_pct =
+          stats.has_sys_other ? stats.sys_other_cpu_pct : latest_sys_cpu_other_pct_;
+      out_tel->sys_logical_cores = GetLinuxLogicalCores();
+      out_tel->sys_mem_used_gb = std::max(0.0, sys_used_gb - end_mem.asr_mb / 1024.0);
+      out_tel->sys_mem_total_gb = sys_total_gb;
       out_tel->vad_segments = std::max(vad_segs, out_text->empty() ? 0 : 1);
       out_tel->has_run = true;
+      out_tel->last_run_was_file = true;
       return true;
     } else {
-      // Offline file mode: Silero VAD speech segmentation (with 200 ms warm-up pad) + batch decode
+      // Offline file mode: Silero VAD speech segmentation + batch decode
+      const double wall_t0 = MonotonicMs();
       std::vector<std::vector<float>> segments;
       const SherpaMnnVoiceActivityDetector *vad = CreateSileroVad(vad_path_);
       if (vad) {
@@ -1430,6 +2144,7 @@ class OpenAsrGtkApp {
             if (seg) SherpaMnnDestroySpeechSegment(seg);
             SherpaMnnVoiceActivityDetectorPop(vad);
           }
+          perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
         }
         SherpaMnnVoiceActivityDetectorFlush(vad);
         while (SherpaMnnVoiceActivityDetectorEmpty(vad) == 0) {
@@ -1441,6 +2156,7 @@ class OpenAsrGtkApp {
           SherpaMnnVoiceActivityDetectorPop(vad);
         }
         SherpaMnnDestroyVoiceActivityDetector(vad);
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; }, 2000000ULL);
       }
 
       int vad_count = static_cast<int>(segments.size());
@@ -1455,10 +2171,12 @@ class OpenAsrGtkApp {
         SherpaMnnOnlineStreamAcceptWaveform(
             stream, 16000, seg.data(), static_cast<int32_t>(seg.size()));
         SherpaMnnOnlineStreamAcceptWaveform(
-            stream, 16000, tail_zeros.data(), static_cast<int32_t>(tail_zeros.size()));
+            stream, 16000, final_tail_zeros.data(), static_cast<int32_t>(final_tail_zeros.size()));
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; }, 2000000ULL);
         SherpaMnnOnlineStreamInputFinished(stream);
         while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
           SherpaMnnDecodeOnlineStream(recognizer_, stream);
+          perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
         }
         std::string txt = ReadStreamText(recognizer_, stream);
         if (!txt.empty()) pieces.push_back(txt);
@@ -1466,27 +2184,36 @@ class OpenAsrGtkApp {
       }
 
       const double compute_ms = MonotonicMs() - wall_t0;
-      const double cpu_delta = std::max(0.0, ReadProcessCpuTimeMs() - cpu_t0);
-      bool is_pss = true;
-      double mem_mb = ReadLinuxMemoryMb(&is_pss);
+      *out_text = JoinUtterances(pieces, lang);
 
-      std::ostringstream joined;
-      for (size_t i = 0; i < pieces.size(); ++i) {
-        if (i > 0) joined << " ";
-        joined << pieces[i];
-      }
-      *out_text = joined.str();
+      MemoryBreakdown end_mem = CurrentMemoryBreakdown();
+      PerfFinalizeResult stats = perf.Finalize(end_mem.asr_mb);
+      double sys_used_gb = 0.0, sys_total_gb = 0.0;
+      ReadLinuxSystemMemoryGb(&sys_used_gb, &sys_total_gb);
 
       out_tel->cold_load_ms = last_cold_load_ms_;
       out_tel->first_token_ms = compute_ms;
       out_tel->decode_ms = compute_ms;
       out_tel->audio_sec = audio_sec;
       out_tel->rtf = (audio_ms > 0.0) ? (compute_ms / audio_ms) : 0.0;
-      out_tel->mem_mb = mem_mb;
-      out_tel->mem_is_pss = is_pss;
-      out_tel->cpu_percent = (cpu_delta / std::max(1.0, compute_ms)) * 100.0;
+      out_tel->asr_mem_current_mb = end_mem.asr_mb;
+      out_tel->asr_mem_avg_mb = stats.mem_avg_mb;
+      out_tel->asr_mem_peak_mb = stats.mem_peak_mb;
+      out_tel->ui_shell_mb = end_mem.ui_shell_mb;
+      out_tel->total_proc_mb = end_mem.total_mb;
+      out_tel->mem_is_pss = end_mem.is_pss;
+      out_tel->asr_cpu_current_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_avg_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_peak_pct = stats.cpu_peak_pct;
+      out_tel->cpu_percent = stats.cpu_avg_pct;
+      out_tel->sys_cpu_other_pct =
+          stats.has_sys_other ? stats.sys_other_cpu_pct : latest_sys_cpu_other_pct_;
+      out_tel->sys_logical_cores = GetLinuxLogicalCores();
+      out_tel->sys_mem_used_gb = std::max(0.0, sys_used_gb - end_mem.asr_mb / 1024.0);
+      out_tel->sys_mem_total_gb = sys_total_gb;
       out_tel->vad_segments = std::max(vad_count, out_text->empty() ? 0 : 1);
       out_tel->has_run = true;
+      out_tel->last_run_was_file = true;
       return true;
     }
   }
@@ -1511,12 +2238,17 @@ class OpenAsrGtkApp {
     }
     if (busy_.load()) return;
 
+    if (selected_mode_ != AsrMode::kStreaming) {
+      selected_mode_ = AsrMode::kStreaming;
+    }
+
     std::string err;
     if (!EnsureEngineLoaded(selected_lang_, num_threads_, &err)) {
       SetFooterStatus(err, false);
       ShowManageModelsDialog();
       return;
     }
+    telemetry_.cold_load_ms = last_cold_load_ms_;
 
     bool use_parec = CommandExistsInPath("parec");
     bool use_arecord = !use_parec && CommandExistsInPath("arecord");
@@ -1557,29 +2289,55 @@ class OpenAsrGtkApp {
     mic_pipe_fd_ = pfd[0];
     mic_running_.store(true);
 
-    gtk_button_set_label(GTK_BUTTON(btn_live_mic_), "Stop Live Mic");
+    gtk_button_set_label(GTK_BUTTON(btn_live_mic_), "Stop Mic");
     gtk_style_context_remove_class(gtk_widget_get_style_context(btn_live_mic_), "btn-primary");
     gtk_style_context_add_class(gtk_widget_get_style_context(btn_live_mic_), "btn-danger");
     gtk_label_set_text(GTK_LABEL(lbl_tx_source_),
                        use_parec ? "Live Mic \xC2\xB7 PulseAudio 16kHz"
                                  : "Live Mic \xC2\xB7 ALSA 16kHz");
     SetFooterStatus("Listening on 16 kHz mono microphone (60 ms chunks)...", true);
+    RefreshUiControls();
 
-    mic_thread_ = std::thread([this]() {
+    AsrLang active_lang = selected_lang_;
+    mic_thread_ = std::thread([this, active_lang]() {
       const SherpaMnnOnlineStream *stream = nullptr;
       {
         std::lock_guard<std::mutex> lk(engine_mu_);
+        if (!recognizer_) {
+          mic_running_.store(false);
+          return;
+        }
         if (stream_vad_) SherpaMnnVoiceActivityDetectorReset(stream_vad_);
         stream = SherpaMnnCreateOnlineStream(recognizer_);
       }
+
+      const double n_cores = static_cast<double>(std::max(1, GetLinuxLogicalCores()));
+      const std::vector<float> endpoint_tail_zeros(9600, 0.0f);
+      const std::vector<float> final_tail_zeros(24000, 0.0f);
       std::vector<int16_t> pcm_buf(960);
       std::vector<float> f_buf(960);
       std::vector<std::string> finalized;
       std::string partial;
+      std::string last_emitted_txt;
       double compute_ms = 0.0;
       double ttft_ms = -1.0;
       int64_t total_samples = 0;
       int vad_segs = 0;
+      int chunk_counter = 0;
+      bool has_speech_since_reset = false;
+
+      uint64_t start_wall_ns = MonotonicNs();
+      uint64_t start_proc_ns = ProcessCpuTimeNs();
+      uint64_t prev_wall_ns = start_wall_ns;
+      uint64_t prev_proc_ns = start_proc_ns;
+      double cpu_cur_pct = 0.0;
+      double cpu_avg_pct = 0.0;
+      double cpu_peak_pct = 0.0;
+
+      MemoryBreakdown m0 = CurrentMemoryBreakdown();
+      double mem_sum_mb = m0.asr_mb;
+      int mem_count = 1;
+      double mem_peak_mb = m0.asr_mb;
 
       while (mic_running_.load()) {
         size_t need = pcm_buf.size() * sizeof(int16_t);
@@ -1600,13 +2358,15 @@ class OpenAsrGtkApp {
         }
 
         double w0 = MonotonicMs();
-        double c0 = ReadProcessCpuTimeMs();
         {
           std::lock_guard<std::mutex> lk(engine_mu_);
+          if (!recognizer_ || !stream) break;
+          bool vad_det = false;
           bool vad_ep = false;
           if (stream_vad_) {
             SherpaMnnVoiceActivityDetectorAcceptWaveform(
                 stream_vad_, f_buf.data(), static_cast<int32_t>(nsamp));
+            vad_det = SherpaMnnVoiceActivityDetectorDetected(stream_vad_) != 0;
             while (SherpaMnnVoiceActivityDetectorEmpty(stream_vad_) == 0) {
               const SherpaMnnSpeechSegment *seg = SherpaMnnVoiceActivityDetectorFront(stream_vad_);
               if (seg) SherpaMnnDestroySpeechSegment(seg);
@@ -1615,63 +2375,196 @@ class OpenAsrGtkApp {
               ++vad_segs;
             }
           }
+          if (vad_det || vad_ep) has_speech_since_reset = true;
+
           SherpaMnnOnlineStreamAcceptWaveform(
               stream, 16000, f_buf.data(), static_cast<int32_t>(nsamp));
           while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
             SherpaMnnDecodeOnlineStream(recognizer_, stream);
           }
           partial = ReadStreamText(recognizer_, stream);
+          if (!partial.empty() && ttft_ms < 0.0) {
+            ttft_ms = compute_ms + (MonotonicMs() - w0);
+          }
+
           bool rec_ep = SherpaMnnOnlineStreamIsEndpoint(recognizer_, stream) != 0;
-          if ((rec_ep || vad_ep) && !partial.empty()) {
-            finalized.push_back(partial);
-            partial.clear();
-            SherpaMnnOnlineStreamReset(recognizer_, stream);
+          if (vad_ep && (!partial.empty() ||
+                         SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0 ||
+                         has_speech_since_reset)) {
+            SherpaMnnOnlineStreamAcceptWaveform(
+                stream, 16000, endpoint_tail_zeros.data(),
+                static_cast<int32_t>(endpoint_tail_zeros.size()));
+            while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
+              SherpaMnnDecodeOnlineStream(recognizer_, stream);
+            }
+            partial = ReadStreamText(recognizer_, stream);
+            if (!partial.empty() && ttft_ms < 0.0) {
+              ttft_ms = compute_ms + (MonotonicMs() - w0);
+            }
+          }
+
+          if (rec_ep || vad_ep) {
+            if (!partial.empty()) {
+              finalized.push_back(partial);
+              partial.clear();
+            }
+            if (!finalized.empty() || vad_ep) {
+              SherpaMnnOnlineStreamReset(recognizer_, stream);
+              has_speech_since_reset = false;
+            }
           }
         }
         double chunk_ms = MonotonicMs() - w0;
-        double cpu_delta = std::max(0.0, ReadProcessCpuTimeMs() - c0);
         compute_ms += chunk_ms;
         total_samples += static_cast<int64_t>(nsamp);
-        if ((!partial.empty() || !finalized.empty()) && ttft_ms < 0.0) {
-          ttft_ms = compute_ms;
-        }
+        ++chunk_counter;
 
-        std::ostringstream joined;
-        for (size_t i = 0; i < finalized.size(); ++i) {
-          if (i > 0) joined << " ";
-          joined << finalized[i];
-        }
-        if (!partial.empty()) {
-          if (!finalized.empty()) joined << " ";
-          joined << partial;
-        }
+        std::vector<std::string> all_parts = finalized;
+        if (!partial.empty()) all_parts.push_back(partial);
+        std::string cur_txt = JoinUtterances(all_parts, active_lang);
+        bool txt_changed = (cur_txt != last_emitted_txt);
 
-        bool is_pss = true;
-        double mem_mb = ReadLinuxMemoryMb(&is_pss);
-        TelemetrySnapshot snap;
-        snap.cold_load_ms = last_cold_load_ms_;
-        snap.first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
-        snap.decode_ms = compute_ms;
-        snap.audio_sec = static_cast<double>(total_samples) / 16000.0;
-        snap.rtf = (snap.audio_sec > 0.0) ? (compute_ms / (snap.audio_sec * 1000.0)) : 0.0;
-        snap.mem_mb = mem_mb;
-        snap.mem_is_pss = is_pss;
-        snap.cpu_percent = (cpu_delta / std::max(1.0, chunk_ms)) * 100.0;
-        snap.vad_segments = std::max(vad_segs, joined.str().empty() ? 0 : 1);
-        snap.has_run = true;
+        // Sample ASR Memory & CPU every 240 ms (4 x 60 ms chunks) or on transcript update
+        if (chunk_counter % 4 == 0 || txt_changed) {
+          last_emitted_txt = cur_txt;
+          uint64_t now_w = MonotonicNs();
+          uint64_t now_p = ProcessCpuTimeNs();
+          if (now_w > prev_wall_ns && (now_w - prev_wall_ns) >= 40000000ULL) {
+            double dt_w = static_cast<double>(now_w - prev_wall_ns);
+            double dt_p = static_cast<double>(now_p >= prev_proc_ns ? (now_p - prev_proc_ns) : 0ULL);
+            cpu_cur_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores)) * 100.0));
+            if (cpu_cur_pct > cpu_peak_pct) cpu_peak_pct = cpu_cur_pct;
+            prev_wall_ns = now_w;
+            prev_proc_ns = now_p;
+          }
+          if (now_w > start_wall_ns) {
+            double tot_w = static_cast<double>(now_w - start_wall_ns);
+            double tot_p = static_cast<double>(now_p >= start_proc_ns ? (now_p - start_proc_ns) : 0ULL);
+            cpu_avg_pct = std::min(100.0, std::max(0.0, (tot_p / (tot_w * n_cores)) * 100.0));
+            if (cpu_avg_pct > cpu_peak_pct) cpu_peak_pct = cpu_avg_pct;
+          }
 
-        std::string cur_txt = joined.str();
-        PostToMain([this, cur_txt, snap]() {
-          ApplyResultToUi(cur_txt, snap, "Live Mic \xC2\xB7 16 kHz",
-                          "Live microphone streaming active", false);
-        });
+          MemoryBreakdown mem = CurrentMemoryBreakdown();
+          mem_sum_mb += mem.asr_mb;
+          ++mem_count;
+          if (mem.asr_mb > mem_peak_mb) mem_peak_mb = mem.asr_mb;
+          double avg_mem = mem_sum_mb / static_cast<double>(std::max(1, mem_count));
+          double peak_mem = std::max(mem_peak_mb, avg_mem);
+
+          double sys_used_gb = 0.0, sys_total_gb = 0.0;
+          ReadLinuxSystemMemoryGb(&sys_used_gb, &sys_total_gb);
+
+          TelemetrySnapshot snap;
+          snap.cold_load_ms = last_cold_load_ms_;
+          snap.first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
+          snap.decode_ms = compute_ms;
+          snap.audio_sec = static_cast<double>(total_samples) / 16000.0;
+          snap.rtf = (snap.audio_sec > 0.0) ? (compute_ms / (snap.audio_sec * 1000.0)) : 0.0;
+          snap.asr_mem_current_mb = mem.asr_mb;
+          snap.asr_mem_avg_mb = avg_mem;
+          snap.asr_mem_peak_mb = peak_mem;
+          snap.ui_shell_mb = mem.ui_shell_mb;
+          snap.total_proc_mb = mem.total_mb;
+          snap.mem_is_pss = mem.is_pss;
+          snap.asr_cpu_current_pct = cpu_cur_pct;
+          snap.asr_cpu_avg_pct = cpu_avg_pct;
+          snap.asr_cpu_peak_pct = cpu_peak_pct;
+          snap.cpu_percent = cpu_avg_pct;
+          snap.sys_logical_cores = static_cast<int>(n_cores);
+          snap.sys_mem_used_gb = std::max(0.0, sys_used_gb - mem.asr_mb / 1024.0);
+          snap.sys_mem_total_gb = sys_total_gb;
+          snap.vad_segments = std::max(vad_segs, cur_txt.empty() ? 0 : 1);
+          snap.has_run = total_samples > 0;
+          snap.last_run_was_file = false;
+
+          PostToMain([this, cur_txt, snap]() {
+            if (shutting_down_.load() || !mic_running_.load()) return;
+            char foot[160];
+            snprintf(foot, sizeof(foot),
+                     "Listening on Live Microphone (%.1f s captured) ...", snap.audio_sec);
+            ApplyResultToUi(cur_txt, snap, "Live Mic \xC2\xB7 16 kHz", foot, false);
+          });
+        }
       }
 
+      // Final flush when microphone stream stops
+      std::string final_txt;
+      TelemetrySnapshot final_snap;
+      bool have_final = false;
       {
         std::lock_guard<std::mutex> lk(engine_mu_);
         if (stream && recognizer_) {
+          double f0 = MonotonicMs();
+          if (stream_vad_) {
+            SherpaMnnVoiceActivityDetectorFlush(stream_vad_);
+            while (SherpaMnnVoiceActivityDetectorEmpty(stream_vad_) == 0) {
+              const SherpaMnnSpeechSegment *seg = SherpaMnnVoiceActivityDetectorFront(stream_vad_);
+              if (seg) SherpaMnnDestroySpeechSegment(seg);
+              SherpaMnnVoiceActivityDetectorPop(stream_vad_);
+              ++vad_segs;
+            }
+          }
+          SherpaMnnOnlineStreamAcceptWaveform(
+              stream, 16000, final_tail_zeros.data(),
+              static_cast<int32_t>(final_tail_zeros.size()));
+          SherpaMnnOnlineStreamInputFinished(stream);
+          while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
+            SherpaMnnDecodeOnlineStream(recognizer_, stream);
+          }
+          std::string tail = ReadStreamText(recognizer_, stream);
+          compute_ms += (MonotonicMs() - f0);
+          if (!tail.empty()) {
+            if (ttft_ms < 0.0) ttft_ms = compute_ms;
+            finalized.push_back(tail);
+          }
           SherpaMnnDestroyOnlineStream(stream);
+          stream = nullptr;
+
+          if (total_samples > 0) {
+            final_txt = JoinUtterances(finalized, active_lang);
+            MemoryBreakdown mem = CurrentMemoryBreakdown();
+            mem_sum_mb += mem.asr_mb;
+            ++mem_count;
+            if (mem.asr_mb > mem_peak_mb) mem_peak_mb = mem.asr_mb;
+            double avg_mem = mem_sum_mb / static_cast<double>(std::max(1, mem_count));
+            double peak_mem = std::max(mem_peak_mb, avg_mem);
+            double sys_used_gb = 0.0, sys_total_gb = 0.0;
+            ReadLinuxSystemMemoryGb(&sys_used_gb, &sys_total_gb);
+
+            final_snap.cold_load_ms = last_cold_load_ms_;
+            final_snap.first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
+            final_snap.decode_ms = compute_ms;
+            final_snap.audio_sec = static_cast<double>(total_samples) / 16000.0;
+            final_snap.rtf =
+                (final_snap.audio_sec > 0.0) ? (compute_ms / (final_snap.audio_sec * 1000.0)) : 0.0;
+            final_snap.asr_mem_current_mb = mem.asr_mb;
+            final_snap.asr_mem_avg_mb = avg_mem;
+            final_snap.asr_mem_peak_mb = peak_mem;
+            final_snap.ui_shell_mb = mem.ui_shell_mb;
+            final_snap.total_proc_mb = mem.total_mb;
+            final_snap.mem_is_pss = mem.is_pss;
+            final_snap.asr_cpu_current_pct = 0.0;
+            final_snap.asr_cpu_avg_pct = cpu_avg_pct;
+            final_snap.asr_cpu_peak_pct = cpu_peak_pct;
+            final_snap.cpu_percent = cpu_avg_pct;
+            final_snap.sys_logical_cores = static_cast<int>(n_cores);
+            final_snap.sys_mem_used_gb = std::max(0.0, sys_used_gb - mem.asr_mb / 1024.0);
+            final_snap.sys_mem_total_gb = sys_total_gb;
+            final_snap.vad_segments = std::max(vad_segs, final_txt.empty() ? 0 : 1);
+            final_snap.has_run = true;
+            final_snap.last_run_was_file = false;
+            have_final = true;
+          }
         }
+      }
+
+      if (have_final && !shutting_down_.load()) {
+        PostToMain([this, final_txt, final_snap]() {
+          if (shutting_down_.load()) return;
+          ApplyResultToUi(final_txt, final_snap, "Live Mic \xC2\xB7 16 kHz",
+                          "Microphone stopped", true);
+          RefreshUiControls();
+        });
       }
     });
   }
@@ -1695,11 +2588,13 @@ class OpenAsrGtkApp {
       waitpid(mic_pid_, &st, 0);
       mic_pid_ = -1;
     }
-    if (btn_live_mic_) {
+    telemetry_.asr_cpu_current_pct = 0.0;
+    if (btn_live_mic_ && !shutting_down_.load()) {
       gtk_button_set_label(GTK_BUTTON(btn_live_mic_), "Start Live Mic");
       gtk_style_context_remove_class(gtk_widget_get_style_context(btn_live_mic_), "btn-danger");
       gtk_style_context_add_class(gtk_widget_get_style_context(btn_live_mic_), "btn-primary");
       SetFooterStatus("Live microphone stopped.", true);
+      RefreshUiControls();
     }
   }
 
@@ -1714,21 +2609,142 @@ class OpenAsrGtkApp {
   }
 
   void SelectLanguage(AsrLang lang) {
-    if (mic_running_.load() || busy_.load()) return;
+    if (IsConfigLocked() || selected_lang_ == lang) return;
     selected_lang_ = lang;
+    ResetRunTelemetryForConfigChange();
+    if (current_transcript_.empty()) {
+      SetTranscriptPlaceholder();
+    }
     RefreshUiControls();
+    PreloadActiveModelAsync();
   }
 
   void SelectMode(AsrMode mode) {
-    if (mic_running_.load() || busy_.load()) return;
+    if (IsConfigLocked() || selected_mode_ == mode) return;
     selected_mode_ = mode;
     RefreshUiControls();
   }
 
   void SelectThreads(int t) {
-    if (mic_running_.load() || busy_.load()) return;
+    if (IsConfigLocked() || num_threads_ == t) return;
     num_threads_ = t;
+    ResetRunTelemetryForConfigChange();
     RefreshUiControls();
+    PreloadActiveModelAsync();
+  }
+
+  static void SetBadgeLabel(GtkWidget *lbl, const std::string &txt) {
+    if (txt.empty()) {
+      gtk_widget_hide(lbl);
+    } else {
+      gtk_label_set_text(GTK_LABEL(lbl), txt.c_str());
+      gtk_widget_show(lbl);
+    }
+  }
+
+  void RefreshTelemetryHud() {
+    if (!card_rtf_.lbl_val) return;
+
+    ModelStatus active_st = QueryModelStatus(selected_lang_);
+    const bool is_stream = (selected_mode_ == AsrMode::kStreaming);
+    const bool is_mic = mic_running_.load();
+
+    // 1. RTF Card
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%.4f", telemetry_.rtf);
+    gtk_label_set_text(GTK_LABEL(card_rtf_.lbl_val), buf);
+    if (telemetry_.rtf > 0.0001) {
+      snprintf(buf, sizeof(buf), "%.1fx RT", 1.0 / telemetry_.rtf);
+      SetBadgeLabel(card_rtf_.lbl_badge, buf);
+    } else {
+      SetBadgeLabel(card_rtf_.lbl_badge, "");
+    }
+    if (telemetry_.decode_ms > 0.0) {
+      snprintf(buf, sizeof(buf), "Compute %.1f ms / %.1f s",
+               telemetry_.decode_ms, telemetry_.audio_sec);
+    } else {
+      snprintf(buf, sizeof(buf), "ASR Compute / Audio");
+    }
+    gtk_label_set_text(GTK_LABEL(card_rtf_.lbl_primary), buf);
+    snprintf(buf, sizeof(buf), "Cold Load: %.1f ms", telemetry_.cold_load_ms);
+    gtk_label_set_text(GTK_LABEL(card_rtf_.lbl_sys), buf);
+
+    // 2. Latency Card (TTFT vs Decode Latency)
+    gtk_label_set_text(GTK_LABEL(card_lat_.lbl_title),
+                       is_stream ? "FIRST TOKEN (TTFT)" : "DECODE LATENCY");
+    SetBadgeLabel(card_lat_.lbl_badge, is_stream ? "60ms" : "VAD");
+    double lat_val = is_stream ? telemetry_.first_token_ms : telemetry_.decode_ms;
+    snprintf(buf, sizeof(buf), "%.1f ms", lat_val);
+    gtk_label_set_text(GTK_LABEL(card_lat_.lbl_val), buf);
+    if (is_stream) {
+      snprintf(buf, sizeof(buf), "Total Compute: %.1f ms", telemetry_.decode_ms);
+    } else {
+      snprintf(buf, sizeof(buf), "VAD + Segment Decode");
+    }
+    gtk_label_set_text(GTK_LABEL(card_lat_.lbl_primary), buf);
+    snprintf(buf, sizeof(buf), "Silero VAD: %d seg", telemetry_.vad_segments);
+    gtk_label_set_text(GTK_LABEL(card_lat_.lbl_sys), buf);
+
+    // 3. ASR Memory vs System RAM Card
+    const char *mem_badge = is_mic
+        ? "LIVE"
+        : (telemetry_.has_run ? (telemetry_.last_run_was_file ? "FILE AVG" : "MIC") : "IDLE");
+    SetBadgeLabel(card_mem_.lbl_badge, mem_badge);
+    double mem_headline = (telemetry_.has_run && telemetry_.last_run_was_file && !is_mic)
+        ? telemetry_.asr_mem_avg_mb
+        : telemetry_.asr_mem_current_mb;
+    snprintf(buf, sizeof(buf), "%.1f MB", mem_headline);
+    gtk_label_set_text(GTK_LABEL(card_mem_.lbl_val), buf);
+
+    if (telemetry_.has_run) {
+      snprintf(buf, sizeof(buf), "ASR Avg %.1f \xC2\xB7 Peak %.1f MB",
+               telemetry_.asr_mem_avg_mb, telemetry_.asr_mem_peak_mb);
+    } else if (telemetry_.asr_mem_current_mb > 0.1) {
+      snprintf(buf, sizeof(buf), "ASR Model Resident (Idle)");
+    } else if (active_st.installed) {
+      snprintf(buf, sizeof(buf), "ASR Standby (Ready)");
+    } else {
+      snprintf(buf, sizeof(buf), "No ASR Model Installed");
+    }
+    gtk_label_set_text(GTK_LABEL(card_mem_.lbl_primary), buf);
+
+    double sys_mem_pct = (telemetry_.sys_mem_total_gb > 0.0)
+        ? (telemetry_.sys_mem_used_gb * 100.0 / telemetry_.sys_mem_total_gb)
+        : 0.0;
+    snprintf(buf, sizeof(buf), "Sys %.1f/%.0f GB (%.0f%%) \xC2\xB7 UI %.0fM",
+             telemetry_.sys_mem_used_gb, telemetry_.sys_mem_total_gb,
+             sys_mem_pct, telemetry_.ui_shell_mb);
+    gtk_label_set_text(GTK_LABEL(card_mem_.lbl_sys), buf);
+
+    // 4. ASR CPU Load vs System Other CPU Card
+    if (is_mic) {
+      snprintf(buf, sizeof(buf), "LIVE %dT", num_threads_);
+    } else if (telemetry_.has_run && telemetry_.last_run_was_file) {
+      snprintf(buf, sizeof(buf), "AVG %dT", num_threads_);
+    } else {
+      snprintf(buf, sizeof(buf), "%dT", num_threads_);
+    }
+    SetBadgeLabel(card_cpu_.lbl_badge, buf);
+
+    double cpu_headline = is_mic
+        ? telemetry_.asr_cpu_current_pct
+        : ((telemetry_.has_run && telemetry_.last_run_was_file)
+               ? telemetry_.asr_cpu_avg_pct
+               : telemetry_.asr_cpu_current_pct);
+    snprintf(buf, sizeof(buf), "%.1f %%", cpu_headline);
+    gtk_label_set_text(GTK_LABEL(card_cpu_.lbl_val), buf);
+
+    if (telemetry_.has_run) {
+      snprintf(buf, sizeof(buf), "ASR Avg %.1f%% \xC2\xB7 Peak %.1f%%",
+               telemetry_.asr_cpu_avg_pct, telemetry_.asr_cpu_peak_pct);
+    } else {
+      snprintf(buf, sizeof(buf), "ASR Idle (%d-Thread Engine)", num_threads_);
+    }
+    gtk_label_set_text(GTK_LABEL(card_cpu_.lbl_primary), buf);
+
+    snprintf(buf, sizeof(buf), "Sys Other %.1f%% \xC2\xB7 %d-Core",
+             telemetry_.sys_cpu_other_pct, std::max(1, telemetry_.sys_logical_cores));
+    gtk_label_set_text(GTK_LABEL(card_cpu_.lbl_sys), buf);
   }
 
   void RefreshUiControls() {
@@ -1761,22 +2777,55 @@ class OpenAsrGtkApp {
     toggle_cls(btn_mode_stream_, "mode-active", selected_mode_ == AsrMode::kStreaming);
     toggle_cls(btn_mode_offline_, "mode-active", selected_mode_ == AsrMode::kOffline);
 
+    const bool locked = IsConfigLocked();
+    gtk_widget_set_sensitive(btn_lang_zh_, !locked);
+    gtk_widget_set_sensitive(btn_lang_en_, !locked);
+    gtk_widget_set_sensitive(btn_mode_stream_, !locked);
+    gtk_widget_set_sensitive(btn_mode_offline_, !locked);
+    gtk_widget_set_sensitive(btn_models_, !locked);
+
+    GtkStyleContext *cpu_ctx = gtk_widget_get_style_context(lbl_cpu_caption_);
+    if (locked) {
+      gtk_label_set_text(GTK_LABEL(lbl_cpu_caption_), "LOCK \xC2\xB7 CPU:");
+      gtk_style_context_remove_class(cpu_ctx, "subtitle-main");
+      gtk_style_context_add_class(cpu_ctx, "cpu-locked");
+    } else {
+      gtk_label_set_text(GTK_LABEL(lbl_cpu_caption_), "CPU:");
+      gtk_style_context_remove_class(cpu_ctx, "cpu-locked");
+      gtk_style_context_add_class(cpu_ctx, "subtitle-main");
+    }
+
     const int thread_vals[3] = {1, 2, 4};
     for (int i = 0; i < 3; ++i) {
       toggle_cls(btn_threads_[i], "thread-active", num_threads_ == thread_vals[i]);
+      gtk_widget_set_sensitive(btn_threads_[i], !locked);
+      std::string tip = locked
+          ? "Stop recording or wait for transcription to complete before changing CPU threads."
+          : ("Run ASR engine with " + std::to_string(thread_vals[i]) +
+             (thread_vals[i] > 1 ? " CPU threads" : " CPU thread"));
+      gtk_widget_set_tooltip_text(btn_threads_[i], tip.c_str());
     }
 
-    gtk_button_set_label(GTK_BUTTON(btn_wav_),
-                         selected_mode_ == AsrMode::kStreaming ? "Stream WAV..." : "Select WAV...");
+    const bool is_stream = (selected_mode_ == AsrMode::kStreaming);
+    gtk_widget_set_visible(btn_live_mic_, is_stream);
+    gtk_widget_set_sensitive(btn_live_mic_, !busy_.load());
+    gtk_widget_set_sensitive(btn_sample_, !locked);
+    gtk_widget_set_sensitive(btn_wav_, !locked);
 
-    gtk_label_set_text(GTK_LABEL(lbl_ttft_title_),
-                       selected_mode_ == AsrMode::kStreaming ? "FIRST TOKEN (TTFT)"
-                                                             : "DECODE LATENCY");
-    gtk_label_set_text(GTK_LABEL(lbl_ttft_sub_),
-                       selected_mode_ == AsrMode::kStreaming ? "Streaming Response"
-                                                             : "Offline Batch");
-    std::string cpu_sub = std::to_string(num_threads_) + "-Thread Engine";
-    gtk_label_set_text(GTK_LABEL(lbl_cpu_sub_), cpu_sub.c_str());
+    GtkStyleContext *smp_ctx = gtk_widget_get_style_context(btn_sample_);
+    if (is_stream) {
+      gtk_button_set_label(GTK_BUTTON(btn_sample_), "Sample (4.0s)");
+      gtk_style_context_remove_class(smp_ctx, "btn-primary");
+      gtk_style_context_add_class(smp_ctx, "btn-action");
+      gtk_button_set_label(GTK_BUTTON(btn_wav_), "Stream WAV...");
+    } else {
+      gtk_button_set_label(GTK_BUTTON(btn_sample_), "Transcribe Sample (4.0s)");
+      gtk_style_context_remove_class(smp_ctx, "btn-action");
+      gtk_style_context_add_class(smp_ctx, "btn-primary");
+      gtk_button_set_label(GTK_BUTTON(btn_wav_), "Select WAV File...");
+    }
+
+    RefreshTelemetryHud();
   }
 
   void SetTranscriptPlaceholder() {
@@ -1790,6 +2839,16 @@ class OpenAsrGtkApp {
     current_transcript_.clear();
   }
 
+  void ApplyIncomingTelemetry(const TelemetrySnapshot &incoming) {
+    TelemetrySnapshot merged = incoming;
+    if (merged.sys_cpu_other_pct <= 0.0 && latest_sys_cpu_other_pct_ > 0.0) {
+      merged.sys_cpu_other_pct = latest_sys_cpu_other_pct_;
+    } else if (merged.sys_cpu_other_pct > 0.0) {
+      latest_sys_cpu_other_pct_ = merged.sys_cpu_other_pct;
+    }
+    telemetry_ = merged;
+  }
+
   void ApplyResultToUi(const std::string &transcript,
                        const TelemetrySnapshot &tel,
                        const std::string &source_tag,
@@ -1800,38 +2859,18 @@ class OpenAsrGtkApp {
     gtk_text_buffer_set_text(buf, transcript.c_str(), -1);
     gtk_label_set_text(GTK_LABEL(lbl_tx_source_), source_tag.c_str());
 
-    char rtf_buf[32], ttft_buf[32], mem_buf[32], cpu_buf[32];
-    snprintf(rtf_buf, sizeof(rtf_buf), "%.4f", tel.rtf);
-    snprintf(ttft_buf, sizeof(ttft_buf), "%.1f ms", tel.first_token_ms);
-    snprintf(mem_buf, sizeof(mem_buf), "%.1f MB", tel.mem_mb);
-    snprintf(cpu_buf, sizeof(cpu_buf), "%.1f %%", tel.cpu_percent);
-
-    gtk_label_set_text(GTK_LABEL(lbl_rtf_val_), rtf_buf);
-    gtk_label_set_text(GTK_LABEL(lbl_ttft_val_), ttft_buf);
-    gtk_label_set_text(GTK_LABEL(lbl_mem_val_), mem_buf);
-    gtk_label_set_text(GTK_LABEL(lbl_mem_title_),
-                       tel.mem_is_pss ? "MEMORY (PSS)" : "MEMORY (RSS)");
-    gtk_label_set_text(GTK_LABEL(lbl_mem_sub_),
-                       tel.mem_is_pss ? "Linux smaps Pss" : "Linux VmRSS");
-    gtk_label_set_text(GTK_LABEL(lbl_cpu_val_), cpu_buf);
-
-    char strip_buf[160];
-    snprintf(strip_buf, sizeof(strip_buf),
-             "Cold Load: %.1f ms  \xC2\xB7  Audio: %.2f s  \xC2\xB7  Compute: %.1f ms",
-             tel.cold_load_ms, tel.audio_sec, tel.decode_ms);
-    gtk_label_set_text(GTK_LABEL(lbl_strip_left_), strip_buf);
-
-    char vad_buf[64];
-    snprintf(vad_buf, sizeof(vad_buf), "Silero VAD: %d seg", tel.vad_segments);
-    gtk_label_set_text(GTK_LABEL(lbl_strip_vad_), vad_buf);
+    ApplyIncomingTelemetry(tel);
+    RefreshTelemetryHud();
 
     if (completed) {
-      char foot_buf[220];
+      char foot_buf[240];
+      double disp_lat =
+          (selected_mode_ == AsrMode::kStreaming) ? telemetry_.first_token_ms : telemetry_.decode_ms;
       snprintf(foot_buf, sizeof(foot_buf),
                "\xE2\x97\x8F %s \xC2\xB7 RTF %.4f \xC2\xB7 %s %.1f ms",
-               footer_prefix.c_str(), tel.rtf,
+               footer_prefix.c_str(), telemetry_.rtf,
                selected_mode_ == AsrMode::kStreaming ? "TTFT" : "Decode",
-               tel.first_token_ms);
+               disp_lat);
       gtk_label_set_text(GTK_LABEL(lbl_footer_left_), foot_buf);
     } else {
       SetFooterStatus(footer_prefix, true);
@@ -1860,7 +2899,7 @@ class OpenAsrGtkApp {
   }
 
   void RunBundledSampleAsync() {
-    if (busy_.load() || mic_running_.load()) return;
+    if (IsConfigLocked()) return;
     std::string sample = FindResource(selected_lang_ == AsrLang::kZh
                                           ? "sample_zh_16k.wav"
                                           : "sample_en_16k.wav");
@@ -1872,13 +2911,14 @@ class OpenAsrGtkApp {
   }
 
   void PickAndRunWavFile() {
-    if (busy_.load() || mic_running_.load()) return;
+    if (IsConfigLocked()) return;
     GtkFileChooserNative *dlg = gtk_file_chooser_native_new(
         "Select 16 kHz / PCM WAV Audio File",
-        GTK_WINDOW(main_win_),
+        ActiveTransientParent(),
         GTK_FILE_CHOOSER_ACTION_OPEN,
-        "_Open",
+        "_Transcribe",
         "_Cancel");
+    gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dlg), TRUE);
     GtkFileFilter *flt = gtk_file_filter_new();
     gtk_file_filter_set_name(flt, "WAV Audio (*.wav)");
     gtk_file_filter_add_pattern(flt, "*.wav");
@@ -1899,6 +2939,7 @@ class OpenAsrGtkApp {
   }
 
   void RunWavFileAsync(const std::string &wav_path) {
+    if (IsConfigLocked()) return;
     if (!QueryModelStatus(selected_lang_).installed) {
       SetFooterStatus("Model weights not installed yet. Opening Manage Models...", false);
       ShowManageModelsDialog();
@@ -1909,19 +2950,25 @@ class OpenAsrGtkApp {
     AsrMode mode = selected_mode_;
     int threads = num_threads_;
     std::string bname = BaseName(wav_path);
+    gtk_label_set_text(GTK_LABEL(lbl_tx_source_),
+                       ((mode == AsrMode::kStreaming ? "Stream \xC2\xB7 " : "Offline \xC2\xB7 ") + bname).c_str());
     SetFooterStatus("Running local MNN inference on " + bname + " ...", true);
+    RefreshUiControls();
 
     std::thread([this, lang, mode, threads, wav_path, bname]() {
       std::string txt, err;
       TelemetrySnapshot tel;
       bool ok = ExecuteWavInference(lang, mode, threads, wav_path, &txt, &tel, &err);
       PostToMain([this, ok, mode, bname, txt, tel, err]() {
+        if (shutting_down_.load()) return;
         busy_.store(false);
-        RefreshUiControls();
         if (!ok) {
+          RefreshUiControls();
           SetFooterStatus(err, false);
           return;
         }
+        TelemetrySnapshot idle_done = tel;
+        idle_done.asr_cpu_current_pct = tel.asr_cpu_avg_pct;
         std::string tag =
             std::string(mode == AsrMode::kStreaming ? "Stream \xC2\xB7 " : "Offline \xC2\xB7 ") +
             bname;
@@ -1929,7 +2976,8 @@ class OpenAsrGtkApp {
             std::string(mode == AsrMode::kStreaming ? "Streaming complete \xC2\xB7 "
                                                     : "Offline complete \xC2\xB7 ") +
             bname;
-        ApplyResultToUi(txt, tel, tag, prefix, true);
+        ApplyResultToUi(txt, idle_done, tag, prefix, true);
+        RefreshUiControls();
       });
     }).detach();
   }
@@ -1946,21 +2994,48 @@ class OpenAsrGtkApp {
     }
   }
 
+  static void OpenLocalFolder(GtkWindow *parent, const std::string &dir_path) {
+    MkdirRecursive(dir_path);
+    gchar *uri = g_filename_to_uri(dir_path.c_str(), nullptr, nullptr);
+    if (uri) {
+      OpenExternalUrl(parent, uri);
+      g_free(uri);
+    } else {
+      pid_t pid = fork();
+      if (pid == 0) {
+        execlp("xdg-open", "xdg-open", dir_path.c_str(), static_cast<char *>(nullptr));
+        _exit(0);
+      }
+    }
+  }
+
   // Manage Models Modal Window (Standard top-level modal GtkWindow for zero X11 CSD shadow frame)
   GtkWidget *CreateManageModelsWindow(bool auto_mode = false) {
+    if (models_win_ && !auto_mode) {
+      gtk_window_present(GTK_WINDOW(models_win_));
+      return models_win_;
+    }
+
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "Manage Models - VoxNexus OpenASR");
     gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(main_win_));
     gtk_window_set_modal(GTK_WINDOW(win), auto_mode ? FALSE : TRUE);
-    gtk_window_set_default_size(GTK_WINDOW(win), 700, 620);
-    gtk_widget_set_size_request(win, 700, 620);
+    gtk_window_set_default_size(GTK_WINDOW(win), 720, 640);
+    gtk_widget_set_size_request(win, 720, 640);
     gtk_style_context_add_class(gtk_widget_get_style_context(win), "modal-root");
 
-    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    models_win_ = win;
+    g_signal_connect(win, "destroy", G_CALLBACK(+[](GtkWidget *w, gpointer d) {
+                       auto *self = static_cast<OpenAsrGtkApp *>(d);
+                       if (self->models_win_ == w) self->models_win_ = nullptr;
+                     }),
+                     this);
+
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 9);
     gtk_widget_set_margin_start(vbox, 18);
     gtk_widget_set_margin_end(vbox, 18);
-    gtk_widget_set_margin_top(vbox, 16);
-    gtk_widget_set_margin_bottom(vbox, 16);
+    gtk_widget_set_margin_top(vbox, 15);
+    gtk_widget_set_margin_bottom(vbox, 15);
     gtk_container_add(GTK_CONTAINER(win), vbox);
 
     // Header
@@ -2010,8 +3085,10 @@ class OpenAsrGtkApp {
     gtk_box_pack_start(GTK_BOX(st_row), lbl_en_pill, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), st_row, FALSE, FALSE, 0);
 
-    GtkWidget *lbl_feedback = gtk_label_new(("Local store: " + model_root_).c_str());
+    GtkWidget *lbl_feedback =
+        gtk_label_new(("Local drop folder: " + model_root_ + "/{zh,en}").c_str());
     gtk_widget_set_halign(lbl_feedback, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(lbl_feedback), PANGO_ELLIPSIZE_MIDDLE);
     gtk_style_context_add_class(gtk_widget_get_style_context(lbl_feedback), "strip-mono");
 
     auto refresh_modal = [this, lbl_zh_pill, lbl_en_pill, fmt_st]() {
@@ -2027,11 +3104,12 @@ class OpenAsrGtkApp {
       gtk_style_context_remove_class(ec, "status-missing");
       gtk_style_context_add_class(zc, z.installed ? "status-ready" : "status-missing");
       gtk_style_context_add_class(ec, e.installed ? "status-ready" : "status-missing");
+      if (current_transcript_.empty()) SetTranscriptPlaceholder();
       RefreshUiControls();
     };
 
     // Gate & Commercial License Banner
-    GtkWidget *gate_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    GtkWidget *gate_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
     gtk_style_context_add_class(gtk_widget_get_style_context(gate_card), "card");
     GtkWidget *gt = gtk_label_new("Gated Model Access & Commercial Registration");
     gtk_widget_set_halign(gt, GTK_ALIGN_START);
@@ -2064,8 +3142,8 @@ class OpenAsrGtkApp {
     gtk_box_pack_start(GTK_BOX(gate_card), gbtns, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), gate_card, FALSE, FALSE, 0);
 
-    auto make_channel = [&](const char *num, const char *title, const char *desc) -> GtkWidget * {
-      GtkWidget *c = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    auto make_channel = [&](const char *num, const char *title, const std::string &desc) -> GtkWidget * {
+      GtkWidget *c = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
       gtk_style_context_add_class(gtk_widget_get_style_context(c), "card");
       GtkWidget *r = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
       GtkWidget *n = gtk_label_new(num);
@@ -2074,7 +3152,7 @@ class OpenAsrGtkApp {
       gtk_widget_set_halign(t, GTK_ALIGN_START);
       gtk_box_pack_start(GTK_BOX(r), n, FALSE, FALSE, 0);
       gtk_box_pack_start(GTK_BOX(r), t, FALSE, FALSE, 0);
-      GtkWidget *d = gtk_label_new(desc);
+      GtkWidget *d = gtk_label_new(desc.c_str());
       gtk_label_set_line_wrap(GTK_LABEL(d), TRUE);
       gtk_label_set_xalign(GTK_LABEL(d), 0.0f);
       gtk_style_context_add_class(gtk_widget_get_style_context(d), "subtitle-main");
@@ -2113,6 +3191,7 @@ class OpenAsrGtkApp {
       GtkFileChooserNative *fc = gtk_file_chooser_native_new(
           "Select VoxNexus-ASR Model .zip Bundle", GTK_WINDOW(ctx->win),
           GTK_FILE_CHOOSER_ACTION_OPEN, "_Import", "_Cancel");
+      gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(fc), TRUE);
       GtkFileFilter *flt = gtk_file_filter_new();
       gtk_file_filter_set_name(flt, "ZIP Model Bundle (*.zip)");
       gtk_file_filter_add_pattern(flt, "*.zip");
@@ -2121,9 +3200,12 @@ class OpenAsrGtkApp {
         char *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(fc));
         if (fn) {
           std::string msg;
-          ctx->app->ImportZipForLang(lang, fn, &msg);
+          bool ok = ctx->app->ImportZipForLang(lang, fn, &msg);
           gtk_label_set_text(GTK_LABEL(ctx->lbl_fb), msg.c_str());
           ctx->refresh();
+          if (ok && lang == ctx->app->selected_lang_) {
+            ctx->app->PreloadActiveModelAsync();
+          }
           g_free(fn);
         }
       }
@@ -2157,9 +3239,12 @@ class OpenAsrGtkApp {
       gtk_label_set_text(GTK_LABEL(ctx->lbl_fb), "Downloading from huggingface.co/voxnexusai ...");
       while (gtk_events_pending()) gtk_main_iteration_do(FALSE);
       std::string msg;
-      ctx->app->DownloadWithHfToken(lang, tok, &msg);
+      bool ok = ctx->app->DownloadWithHfToken(lang, tok, &msg);
       gtk_label_set_text(GTK_LABEL(ctx->lbl_fb), msg.c_str());
       ctx->refresh();
+      if (ok && lang == ctx->app->selected_lang_) {
+        ctx->app->PreloadActiveModelAsync();
+      }
     };
     g_object_set_data(G_OBJECT(btn_dl_zh), "lang", GINT_TO_POINTER(0));
     g_object_set_data(G_OBJECT(btn_dl_en), "lang", GINT_TO_POINTER(1));
@@ -2170,14 +3255,18 @@ class OpenAsrGtkApp {
     gtk_box_pack_start(GTK_BOX(ch2_row), btn_dl_en, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ch2), ch2_row, FALSE, FALSE, 0);
 
-    // Channel 3 & 4 Combined Row: Select Folder & Rescan Local Directory
+    // Channel 3 & 4: Select Folder, Open/Rescan/Clear Local XDG Drop Directory
     GtkWidget *ch3 = make_channel(
-        "3", "Select Model Folder or Rescan Local XDG Directory",
-        ("Import an unzipped directory or rescan " + model_root_ + "/{zh,en}.").c_str());
-    GtkWidget *ch3_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *btn_dir_zh = gtk_button_new_with_label("Select ZH Folder...");
-    GtkWidget *btn_dir_en = gtk_button_new_with_label("Select EN Folder...");
-    GtkWidget *btn_rescan = gtk_button_new_with_label("Rescan Local Directory");
+        "3", "Local Folder Import & XDG Drop Directory",
+        "Pick an unzipped folder or drop files/.zip into " + model_root_ + "/{zh,en} and click Rescan.");
+    GtkWidget *ch3_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+    GtkWidget *btn_dir_zh = gtk_button_new_with_label("ZH Folder...");
+    GtkWidget *btn_dir_en = gtk_button_new_with_label("EN Folder...");
+    GtkWidget *btn_open_drop = gtk_button_new_with_label("Open Drop Folder");
+    GtkWidget *btn_rescan = gtk_button_new_with_label("Rescan");
+    GtkWidget *btn_clear_mod = gtk_button_new_with_label("Clear Models");
+    gtk_style_context_add_class(gtk_widget_get_style_context(btn_clear_mod), "btn-danger-soft");
+
     auto dir_cb = +[](GtkButton *b, gpointer p) {
       auto *ctx = static_cast<ModalCtx *>(p);
       AsrLang lang = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "lang")) == 0
@@ -2186,13 +3275,17 @@ class OpenAsrGtkApp {
       GtkFileChooserNative *fc = gtk_file_chooser_native_new(
           "Select Unzipped Model Directory", GTK_WINDOW(ctx->win),
           GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Select", "_Cancel");
+      gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(fc), TRUE);
       if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
         char *fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(fc));
         if (fn) {
           std::string msg;
-          ctx->app->ImportFolderForLang(lang, fn, &msg);
+          bool ok = ctx->app->ImportFolderForLang(lang, fn, &msg);
           gtk_label_set_text(GTK_LABEL(ctx->lbl_fb), msg.c_str());
           ctx->refresh();
+          if (ok && lang == ctx->app->selected_lang_) {
+            ctx->app->PreloadActiveModelAsync();
+          }
           g_free(fn);
         }
       }
@@ -2202,19 +3295,36 @@ class OpenAsrGtkApp {
     g_object_set_data(G_OBJECT(btn_dir_en), "lang", GINT_TO_POINTER(1));
     g_signal_connect(btn_dir_zh, "clicked", G_CALLBACK(dir_cb), mctx);
     g_signal_connect(btn_dir_en, "clicked", G_CALLBACK(dir_cb), mctx);
-    g_signal_connect(btn_rescan, "clicked", G_CALLBACK(+[](GtkButton *, gpointer p) {
+    g_signal_connect(btn_open_drop, "clicked", G_CALLBACK(+[](GtkButton *, gpointer p) {
                        auto *ctx = static_cast<ModalCtx *>(p);
-                       ctx->app->EnsureCompanionLegalFiles(AsrLang::kZh);
-                       ctx->app->EnsureCompanionLegalFiles(AsrLang::kEn);
-                       ctx->refresh();
+                       OpenLocalFolder(GTK_WINDOW(ctx->win), ctx->app->model_root_);
                        gtk_label_set_text(
                            GTK_LABEL(ctx->lbl_fb),
-                           ("Rescanned " + ctx->app->model_root_ + "/{zh,en}.").c_str());
+                           ("Opened local drop directory: " + ctx->app->model_root_).c_str());
                      }),
                      mctx);
+    g_signal_connect(btn_rescan, "clicked", G_CALLBACK(+[](GtkButton *, gpointer p) {
+                       auto *ctx = static_cast<ModalCtx *>(p);
+                       std::string msg;
+                       ctx->app->ScanLocalDropFolders(&msg);
+                       ctx->refresh();
+                       gtk_label_set_text(GTK_LABEL(ctx->lbl_fb), msg.c_str());
+                     }),
+                     mctx);
+    g_signal_connect(btn_clear_mod, "clicked", G_CALLBACK(+[](GtkButton *, gpointer p) {
+                       auto *ctx = static_cast<ModalCtx *>(p);
+                       std::string msg;
+                       ctx->app->ClearInstalledModels(&msg);
+                       ctx->refresh();
+                       gtk_label_set_text(GTK_LABEL(ctx->lbl_fb), msg.c_str());
+                     }),
+                     mctx);
+
     gtk_box_pack_start(GTK_BOX(ch3_btns), btn_dir_zh, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ch3_btns), btn_dir_en, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ch3_btns), btn_open_drop, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ch3_btns), btn_rescan, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ch3_btns), btn_clear_mod, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(ch3), ch3_btns, FALSE, FALSE, 0);
 
     gtk_box_pack_start(GTK_BOX(vbox), lbl_feedback, FALSE, FALSE, 2);
@@ -2224,16 +3334,28 @@ class OpenAsrGtkApp {
   }
 
   void ShowManageModelsDialog() {
+    if (IsConfigLocked()) return;
     CreateManageModelsWindow(false);
   }
 
   void ShowLicensesDialog() {
+    if (licenses_win_) {
+      gtk_window_present(GTK_WINDOW(licenses_win_));
+      return;
+    }
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "Privacy Guarantee & Open-Source Notices");
-    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(main_win_));
+    gtk_window_set_transient_for(GTK_WINDOW(win), ActiveTransientParent());
     gtk_window_set_modal(GTK_WINDOW(win), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(win), 660, 520);
     gtk_style_context_add_class(gtk_widget_get_style_context(win), "modal-root");
+
+    licenses_win_ = win;
+    g_signal_connect(win, "destroy", G_CALLBACK(+[](GtkWidget *w, gpointer d) {
+                       auto *self = static_cast<OpenAsrGtkApp *>(d);
+                       if (self->licenses_win_ == w) self->licenses_win_ = nullptr;
+                     }),
+                     this);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_set_margin_start(vbox, 18);
@@ -2359,6 +3481,10 @@ class OpenAsrGtkApp {
 
   // CLI Headless/Xvfb Automation & E2E Report Writer
   void RunCliAutomation() {
+    PumpUiMs(120);
+    bool is_pss = true;
+    RecordUiBaselineIfUnloaded(ReadLinuxMemoryMb(&is_pss));
+
     std::string msg;
     if (!cli_.import_zip_zh.empty()) {
       if (!ImportZipForLang(AsrLang::kZh, cli_.import_zip_zh, &msg)) {
@@ -2372,6 +3498,7 @@ class OpenAsrGtkApp {
         exit_code_ = 2;
       }
     }
+    RefreshSystemMemorySnapshot();
     RefreshUiControls();
     PumpUiMs(120);
 
@@ -2403,11 +3530,48 @@ class OpenAsrGtkApp {
     std::vector<CaseResult> results;
     bool all_passed = (exit_code_ == 0);
 
-    if (!cli_.autorun.empty()) {
+    if (cli_.autorun == "thread-sweep") {
+      const int sweep_threads[3] = {2, 4, 1};
+      selected_lang_ = AsrLang::kZh;
+      selected_mode_ = AsrMode::kStreaming;
+      std::string wav = FindResource("sample_zh_16k.wav");
+      ModelStatus st = QueryModelStatus(AsrLang::kZh);
+      for (int t : sweep_threads) {
+        num_threads_ = t;
+        ResetRunTelemetryForConfigChange();
+        RefreshUiControls();
+        PumpUiMs(60);
+
+        std::string txt, err;
+        TelemetrySnapshot tel;
+        bool ok = !wav.empty() &&
+                  ExecuteWavInference(AsrLang::kZh, AsrMode::kStreaming, num_threads_, wav, &txt, &tel, &err);
+        bool case_pass = ok && !TrimString(txt).empty() && st.has_license && st.has_notice;
+        if (!case_pass) all_passed = false;
+        if (ok) {
+          ApplyResultToUi(txt, tel, "Stream \xC2\xB7 sample_zh_16k.wav",
+                          "Streaming complete \xC2\xB7 sample_zh_16k.wav", true);
+          PumpUiMs(120);
+        }
+        CaseResult cr;
+        cr.case_id = "zh-stream-" + std::to_string(t) + "T";
+        cr.language = "zh";
+        cr.mode = "streaming";
+        cr.transcript = txt;
+        cr.telemetry = telemetry_;
+        cr.license_present = st.has_license;
+        cr.notice_present = st.has_notice;
+        cr.passed = case_pass;
+        results.push_back(cr);
+      }
+    } else if (!cli_.autorun.empty()) {
       for (const auto &sp : all_specs) {
         if (cli_.autorun != "all" && cli_.autorun != sp.id) continue;
 
-        selected_lang_ = sp.lang;
+        if (selected_lang_ != sp.lang) {
+          selected_lang_ = sp.lang;
+          ResetRunTelemetryForConfigChange();
+        }
         selected_mode_ = sp.mode;
         RefreshUiControls();
 
@@ -2433,10 +3597,10 @@ class OpenAsrGtkApp {
           ApplyResultToUi(txt, tel, tag, prefix, true);
           PumpUiMs(200);
 
-          if ( std::string(sp.id) == "zh-stream" && !cli_.screenshot_zh.empty() ) {
+          if (std::string(sp.id) == "zh-stream" && !cli_.screenshot_zh.empty()) {
             CaptureWindowPng(main_win_, cli_.screenshot_zh);
           }
-          if ( std::string(sp.id) == "en-stream" && !cli_.screenshot_en.empty() ) {
+          if (std::string(sp.id) == "en-stream" && !cli_.screenshot_en.empty()) {
             CaptureWindowPng(main_win_, cli_.screenshot_en);
           }
         } else {
@@ -2448,7 +3612,7 @@ class OpenAsrGtkApp {
         cr.language = (sp.lang == AsrLang::kZh) ? "zh" : "en";
         cr.mode = (sp.mode == AsrMode::kStreaming) ? "streaming" : "offline";
         cr.transcript = txt;
-        cr.telemetry = tel;
+        cr.telemetry = telemetry_;
         cr.license_present = st.has_license;
         cr.notice_present = st.has_notice;
         cr.passed = case_pass;
@@ -2510,8 +3674,17 @@ class OpenAsrGtkApp {
           << "      \"firstTokenMs\": " << r.telemetry.first_token_ms << ",\n"
           << "      \"decodeMs\": " << r.telemetry.decode_ms << ",\n"
           << "      \"rtf\": " << r.telemetry.rtf << ",\n"
-          << "      \"memoryPssMb\": " << r.telemetry.mem_mb << ",\n"
+          << "      \"asrMemAvgMb\": " << r.telemetry.asr_mem_avg_mb << ",\n"
+          << "      \"asrMemPeakMb\": " << r.telemetry.asr_mem_peak_mb << ",\n"
+          << "      \"uiShellMb\": " << r.telemetry.ui_shell_mb << ",\n"
+          << "      \"memoryPssMb\": " << r.telemetry.total_proc_mb << ",\n"
           << "      \"memoryMetric\": \"" << (r.telemetry.mem_is_pss ? "Pss" : "VmRSS") << "\",\n"
+          << "      \"asrCpuAvgPct\": " << r.telemetry.asr_cpu_avg_pct << ",\n"
+          << "      \"asrCpuPeakPct\": " << r.telemetry.asr_cpu_peak_pct << ",\n"
+          << "      \"sysCpuOtherPct\": " << r.telemetry.sys_cpu_other_pct << ",\n"
+          << "      \"sysLogicalCores\": " << r.telemetry.sys_logical_cores << ",\n"
+          << "      \"sysMemUsedGb\": " << r.telemetry.sys_mem_used_gb << ",\n"
+          << "      \"sysMemTotalGb\": " << r.telemetry.sys_mem_total_gb << ",\n"
           << "      \"cpuPercent\": " << r.telemetry.cpu_percent << ",\n"
           << "      \"vadSegments\": " << r.telemetry.vad_segments << ",\n"
           << "      \"licensePresent\": " << (r.license_present ? "true" : "false") << ",\n"
@@ -2521,9 +3694,6 @@ class OpenAsrGtkApp {
     }
     out << "  }\n}\n";
   }
-
- public:
-  int exit_code() const { return exit_code_; }
 
  private:
   CliOptions cli_;
@@ -2544,39 +3714,45 @@ class OpenAsrGtkApp {
   std::string loaded_dir_;
   std::string vad_path_;
   double last_cold_load_ms_ = 0.0;
+  bool mnn_pool_warmed_ = false;
 
+  std::atomic<bool> engine_loaded_{false};
+  std::atomic<double> ui_shell_mb_{0.0};
   std::atomic<bool> busy_{false};
   std::atomic<bool> mic_running_{false};
+  std::atomic<bool> shutting_down_{false};
   pid_t mic_pid_ = -1;
   int mic_pipe_fd_ = -1;
   std::thread mic_thread_;
   std::string current_transcript_;
 
+  TelemetrySnapshot telemetry_;
+  guint sys_timer_id_ = 0;
+  uint64_t prev_host_busy_ticks_ = 0;
+  uint64_t prev_host_total_ticks_ = 0;
+  uint64_t prev_monotonic_ns_ = 0;
+  uint64_t prev_proc_cpu_ns_ = 0;
+  double latest_sys_cpu_other_pct_ = 0.0;
+
   // GTK Widgets
   GtkWidget *main_win_ = nullptr;
+  GtkWidget *models_win_ = nullptr;
+  GtkWidget *licenses_win_ = nullptr;
   GtkWidget *lbl_model_badge_ = nullptr;
+  GtkWidget *btn_models_ = nullptr;
   GtkWidget *btn_lang_zh_ = nullptr;
   GtkWidget *btn_lang_en_ = nullptr;
   GtkWidget *btn_mode_stream_ = nullptr;
   GtkWidget *btn_mode_offline_ = nullptr;
+  GtkWidget *lbl_cpu_caption_ = nullptr;
   GtkWidget *btn_threads_[3] = {nullptr, nullptr, nullptr};
   GtkWidget *btn_live_mic_ = nullptr;
   GtkWidget *btn_sample_ = nullptr;
   GtkWidget *btn_wav_ = nullptr;
-  GtkWidget *lbl_rtf_title_ = nullptr;
-  GtkWidget *lbl_rtf_val_ = nullptr;
-  GtkWidget *lbl_rtf_sub_ = nullptr;
-  GtkWidget *lbl_ttft_title_ = nullptr;
-  GtkWidget *lbl_ttft_val_ = nullptr;
-  GtkWidget *lbl_ttft_sub_ = nullptr;
-  GtkWidget *lbl_mem_title_ = nullptr;
-  GtkWidget *lbl_mem_val_ = nullptr;
-  GtkWidget *lbl_mem_sub_ = nullptr;
-  GtkWidget *lbl_cpu_title_ = nullptr;
-  GtkWidget *lbl_cpu_val_ = nullptr;
-  GtkWidget *lbl_cpu_sub_ = nullptr;
-  GtkWidget *lbl_strip_left_ = nullptr;
-  GtkWidget *lbl_strip_vad_ = nullptr;
+  MetricCardWidgets card_rtf_;
+  MetricCardWidgets card_lat_;
+  MetricCardWidgets card_mem_;
+  MetricCardWidgets card_cpu_;
   GtkWidget *lbl_tx_source_ = nullptr;
   GtkWidget *txt_view_ = nullptr;
   GtkWidget *lbl_footer_left_ = nullptr;

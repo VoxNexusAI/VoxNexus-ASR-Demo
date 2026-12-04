@@ -9,39 +9,104 @@
  */
 package ai.voxnexus.asr.demo;
 
+import android.app.ActivityManager;
+import android.content.Context;
 import android.os.Debug;
-import android.os.SystemClock;
 import android.system.Os;
 import android.system.OsConstants;
 
-import java.io.BufferedReader;
-import java.io.FileReader;
+import java.util.Locale;
 
 /**
- * Samples process memory (PSS MB via Debug.getPss()) and process CPU utilization (%)
- * computed from /proc/self/stat (utime + stime delta / (wallClockDelta * clkTck * numCores)).
+ * Isolated ASR Inference Telemetry (Avg & Peak) vs. System-Wide Load Sampler.
+ *
+ * - ASR CPU Load: 1-ns precision via JNI clock_gettime(CLOCK_PROCESS_CPUTIME_ID) +
+ *   clock_gettime(CLOCK_MONOTONIC), normalized to 0..100% across all N logical cores.
+ * - ASR Memory: Pure ASR Engine + Model footprint (max(0, currentMemMb - uiShellMb)),
+ *   recording empty App/UI shell baseline before loading any .mnn weights and updating cleanly on unload.
+ * - System RAM: ActivityManager.MemoryInfo (totalMem - availMem minus ASR memory).
+ * - System CPU: /proc/stat delta -> cpufreq scaling_cur_freq/cpuinfo_max_freq -> explicit OS Isolated label
+ *   (never faking 0.0% when SELinux restricts host-wide counters).
  */
 public final class TelemetrySampler {
-    private final long clkTck;
+
+    public static final class MemoryBreakdown {
+        public final double asrMb;
+        public final double uiShellMb;
+        public final double totalPssMb;
+        public final double currentRssMb;
+
+        public MemoryBreakdown(double asrMb, double uiShellMb, double totalPssMb, double currentRssMb) {
+            this.asrMb = asrMb;
+            this.uiShellMb = uiShellMb;
+            this.totalPssMb = totalPssMb;
+            this.currentRssMb = currentRssMb;
+        }
+    }
+
+    public static final class SystemTelemetry {
+        public final int logicalCores;
+        public final int sysCpuMode;
+        public final double sysCpuPct;
+        public final double sysMemUsedGb;
+        public final double sysMemTotalGb;
+        public final MemoryBreakdown memory;
+
+        public SystemTelemetry(
+                int logicalCores,
+                int sysCpuMode,
+                double sysCpuPct,
+                double sysMemUsedGb,
+                double sysMemTotalGb,
+                MemoryBreakdown memory) {
+            this.logicalCores = logicalCores;
+            this.sysCpuMode = sysCpuMode;
+            this.sysCpuPct = sysCpuPct;
+            this.sysMemUsedGb = sysMemUsedGb;
+            this.sysMemTotalGb = sysMemTotalGb;
+            this.memory = memory;
+        }
+    }
+
     private final int numCores;
+    private final long[] procStatTicks = new long[]{0L, 0L};
+    private final double[] rawSysCpuOut = new double[]{-1.0};
 
-    private long lastStatTicks = -1L;
-    private long lastWallMs = -1L;
-    private double lastCpuPct = 0.0;
+    private double uiShellPssMb = 0.0;
+    private double uiShellRssMb = 0.0;
 
-    private long winStartTicks = -1L;
-    private long winStartWallMs = -1L;
+    private long prevMonotonicNs = 0L;
+    private long prevProcCpuNs = 0L;
+    private int lastSysCpuMode = VoxNexusAsrBridge.SYS_CPU_ISOLATED;
+    private double lastSysCpuPct = -1.0;
 
     public TelemetrySampler() {
-        long tck = 100L;
+        int cores = 0;
         try {
-            long v = Os.sysconf(OsConstants._SC_CLK_TCK);
-            if (v > 0) tck = v;
+            long conf = Os.sysconf(OsConstants._SC_NPROCESSORS_CONF);
+            if (conf > 0) cores = (int) conf;
         } catch (Throwable ignored) {
         }
-        this.clkTck = tck;
-        this.numCores = Math.max(1, Runtime.getRuntime().availableProcessors());
-        sampleRollingCpuPercent();
+        if (cores <= 0) {
+            try {
+                cores = VoxNexusAsrBridge.nativeGetLogicalCores();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (cores <= 0) {
+            cores = Runtime.getRuntime().availableProcessors();
+        }
+        this.numCores = Math.max(1, cores);
+
+        try {
+            this.prevMonotonicNs = VoxNexusAsrBridge.nativeMonotonicNs();
+            this.prevProcCpuNs = VoxNexusAsrBridge.nativeProcessCpuTimeNs();
+            this.lastSysCpuMode = VoxNexusAsrBridge.nativeSampleSystemCpu(procStatTicks, rawSysCpuOut);
+            if (this.lastSysCpuMode == VoxNexusAsrBridge.SYS_CPU_CPUFREQ) {
+                this.lastSysCpuPct = rawSysCpuOut[0];
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     public int getNumCores() {
@@ -59,63 +124,153 @@ public final class TelemetrySampler {
         try {
             Debug.MemoryInfo mi = new Debug.MemoryInfo();
             Debug.getMemoryInfo(mi);
-            return mi.getTotalPss() / 1024.0;
+            int totalKb = mi.getTotalPss();
+            if (totalKb > 0) {
+                return totalKb / 1024.0;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return VoxNexusAsrBridge.nativeReadProcessRssMb();
         } catch (Throwable ignored) {
             return 0.0;
         }
     }
 
-    public static long readSelfCpuTicks() {
-        try (BufferedReader br = new BufferedReader(new FileReader("/proc/self/stat"), 512)) {
-            String line = br.readLine();
-            if (line == null) return -1L;
-            int rparen = line.lastIndexOf(')');
-            if (rparen < 0 || rparen + 2 >= line.length()) return -1L;
-            String[] fields = line.substring(rparen + 2).trim().split("\\s+");
-            // After "(comm) ", field[0] is state (field 3), utime is field 14 -> index 11, stime is field 15 -> index 12
-            if (fields.length <= 12) return -1L;
-            long utime = Long.parseLong(fields[11]);
-            long stime = Long.parseLong(fields[12]);
-            return utime + stime;
-        } catch (Throwable ignored) {
-            return -1L;
+    private boolean baselineCapturedAfterUiSettle = false;
+
+    public synchronized void captureSettledUiBaseline(boolean isEngineLoaded) {
+        if (isEngineLoaded) return;
+        double pss = readProcessPssMb();
+        double rss = VoxNexusAsrBridge.nativeReadProcessRssMb();
+        if (pss > 0.0) {
+            uiShellPssMb = pss;
+        }
+        if (rss > 0.0) {
+            uiShellRssMb = rss;
+        }
+        baselineCapturedAfterUiSettle = true;
+    }
+
+    public synchronized void recordUiBaselineIfUnloaded(boolean isEngineLoaded) {
+        if (isEngineLoaded) return;
+        double pss = readProcessPssMb();
+        double rss = VoxNexusAsrBridge.nativeReadProcessRssMb();
+        if (!baselineCapturedAfterUiSettle) {
+            if (pss > 0.0) uiShellPssMb = pss;
+            if (rss > 0.0) uiShellRssMb = rss;
+            return;
+        }
+        if (pss > 0.0) {
+            uiShellPssMb = (uiShellPssMb <= 0.0) ? pss : Math.min(uiShellPssMb, pss);
+        }
+        if (rss > 0.0) {
+            uiShellRssMb = (uiShellRssMb <= 0.0) ? rss : Math.min(uiShellRssMb, rss);
         }
     }
 
-    public synchronized double sampleRollingCpuPercent() {
-        long nowWall = SystemClock.elapsedRealtime();
-        long nowTicks = readSelfCpuTicks();
-        if (nowTicks < 0) {
-            return lastCpuPct;
+    public synchronized void refreshBaselineOnUnload() {
+        double pss = readProcessPssMb();
+        double rss = VoxNexusAsrBridge.nativeReadProcessRssMb();
+        if (pss > 0.0) {
+            uiShellPssMb = (baselineCapturedAfterUiSettle && uiShellPssMb > 0.0)
+                    ? Math.min(uiShellPssMb, pss) : pss;
         }
-        if (lastStatTicks >= 0 && lastWallMs >= 0 && nowWall > lastWallMs + 40L) {
-            double dtSec = (nowWall - lastWallMs) / 1000.0;
-            double cpuSec = (double) Math.max(0L, nowTicks - lastStatTicks) / (double) clkTck;
-            double pct = (cpuSec / (dtSec * (double) numCores)) * 100.0;
-            lastCpuPct = Math.max(0.0, Math.min(100.0, pct));
+        if (rss > 0.0) {
+            uiShellRssMb = (baselineCapturedAfterUiSettle && uiShellRssMb > 0.0)
+                    ? Math.min(uiShellRssMb, rss) : rss;
         }
-        lastStatTicks = nowTicks;
-        lastWallMs = nowWall;
-        return lastCpuPct;
+        baselineCapturedAfterUiSettle = true;
     }
 
-    public synchronized void beginInferenceWindow() {
-        winStartWallMs = SystemClock.elapsedRealtime();
-        winStartTicks = readSelfCpuTicks();
+    public synchronized MemoryBreakdown currentMemoryBreakdown(boolean isEngineLoaded) {
+        double totalPss = readProcessPssMb();
+        double curRss = VoxNexusAsrBridge.nativeReadProcessRssMb();
+        if (!isEngineLoaded) {
+            if (!baselineCapturedAfterUiSettle) {
+                if (totalPss > 0.0) uiShellPssMb = totalPss;
+                if (curRss > 0.0) uiShellRssMb = curRss;
+            } else {
+                if (totalPss > 0.0) {
+                    uiShellPssMb = (uiShellPssMb <= 0.0) ? totalPss : Math.min(uiShellPssMb, totalPss);
+                }
+                if (curRss > 0.0) {
+                    uiShellRssMb = (uiShellRssMb <= 0.0) ? curRss : Math.min(uiShellRssMb, curRss);
+                }
+            }
+            double shell = (uiShellPssMb > 0.0) ? uiShellPssMb : totalPss;
+            return new MemoryBreakdown(0.0, shell, totalPss, curRss);
+        }
+
+        double shell = (uiShellPssMb > 0.0) ? Math.min(uiShellPssMb, totalPss) : 0.0;
+        double pssDelta = Math.max(0.0, totalPss - shell);
+        double rssDelta = (uiShellRssMb > 0.0 && curRss > uiShellRssMb) ? (curRss - uiShellRssMb) : 0.0;
+        double asrMb = (pssDelta >= 1.0) ? pssDelta : Math.max(pssDelta, rssDelta);
+        return new MemoryBreakdown(asrMb, shell, totalPss, curRss);
     }
 
-    public synchronized double endInferenceWindowCpuPercent() {
-        long endWall = SystemClock.elapsedRealtime();
-        long endTicks = readSelfCpuTicks();
-        if (winStartTicks < 0 || endTicks < 0 || endWall <= winStartWallMs) {
-            return sampleRollingCpuPercent();
+    public synchronized SystemTelemetry pollSystemTelemetry(Context ctx, boolean isEngineLoaded) {
+        long nowW = VoxNexusAsrBridge.nativeMonotonicNs();
+        long nowP = VoxNexusAsrBridge.nativeProcessCpuTimeNs();
+        double procAllPct = 0.0;
+        if (prevMonotonicNs > 0L && nowW > prevMonotonicNs) {
+            double dtW = (double) (nowW - prevMonotonicNs);
+            double dtP = (double) Math.max(0L, nowP - prevProcCpuNs);
+            procAllPct = Math.max(0.0, Math.min(100.0, (dtP / (dtW * (double) numCores)) * 100.0));
         }
-        double dtSec = Math.max(0.005, (endWall - winStartWallMs) / 1000.0);
-        double cpuSec = (double) Math.max(0L, endTicks - winStartTicks) / (double) clkTck;
-        double pct = (cpuSec / (dtSec * (double) numCores)) * 100.0;
-        lastCpuPct = Math.max(0.0, Math.min(100.0, pct));
-        lastStatTicks = endTicks;
-        lastWallMs = endWall;
-        return lastCpuPct;
+        prevMonotonicNs = nowW;
+        prevProcCpuNs = nowP;
+
+        rawSysCpuOut[0] = -1.0;
+        int mode = VoxNexusAsrBridge.nativeSampleSystemCpu(procStatTicks, rawSysCpuOut);
+        lastSysCpuMode = mode;
+        if (mode == VoxNexusAsrBridge.SYS_CPU_PROC_STAT) {
+            if (rawSysCpuOut[0] >= 0.0) {
+                lastSysCpuPct = Math.max(0.0, rawSysCpuOut[0] - procAllPct);
+            }
+        } else if (mode == VoxNexusAsrBridge.SYS_CPU_CPUFREQ) {
+            lastSysCpuPct = rawSysCpuOut[0];
+        } else {
+            lastSysCpuPct = -1.0;
+        }
+
+        MemoryBreakdown mem = currentMemoryBreakdown(isEngineLoaded);
+
+        double sysUsedGb = 0.0;
+        double sysTotalGb = 0.0;
+        if (ctx != null) {
+            try {
+                ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    if (mi.totalMem > 0L) {
+                        sysTotalGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0);
+                        double rawUsedGb = Math.max(0.0, (mi.totalMem - mi.availMem) / (1024.0 * 1024.0 * 1024.0));
+                        sysUsedGb = Math.max(0.0, rawUsedGb - (mem.asrMb / 1024.0));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        return new SystemTelemetry(numCores, lastSysCpuMode, lastSysCpuPct, sysUsedGb, sysTotalGb, mem);
+    }
+
+    public static String formatSystemCpuDetail(int mode, double pct, int cores) {
+        int safeCores = Math.max(1, cores);
+        if (mode == VoxNexusAsrBridge.SYS_CPU_PROC_STAT && pct >= 0.0) {
+            return String.format(Locale.US, "Sys Other %.1f%% · %d-Core", pct, safeCores);
+        }
+        if (mode == VoxNexusAsrBridge.SYS_CPU_CPUFREQ && pct >= 0.0) {
+            return String.format(Locale.US, "CPU Freq %.1f%% · %d-Core", pct, safeCores);
+        }
+        return String.format(Locale.US, "%d-Core CPU (OS Isolated)", safeCores);
+    }
+
+    public static String formatSystemMemDetail(double sysUsedGb, double sysTotalGb, double uiShellMb) {
+        double pct = (sysTotalGb > 0.0) ? (sysUsedGb * 100.0 / sysTotalGb) : 0.0;
+        return String.format(Locale.US, "Sys %.1f/%.0f GB (%.0f%%) · UI %.0fM",
+                sysUsedGb, sysTotalGb, pct, uiShellMb);
     }
 }

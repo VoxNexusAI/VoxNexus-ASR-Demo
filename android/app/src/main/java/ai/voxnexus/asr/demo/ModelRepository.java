@@ -179,11 +179,22 @@ public final class ModelRepository {
         }
     }
 
+    private static long minRequiredBytes(String canonicalName) {
+        if (canonicalName == null) return 1L;
+        if (canonicalName.endsWith(".mnn")) return 50_000L;
+        if ("tokens.txt".equals(canonicalName)) return 64L;
+        return 1L;
+    }
+
+    private static boolean isValidModelFile(File f, String canonicalName) {
+        return f != null && f.isFile() && f.length() >= minRequiredBytes(canonicalName);
+    }
+
     public static boolean hasCoreWeights(File modelDir) {
         if (modelDir == null || !modelDir.isDirectory()) return false;
         for (String name : CORE_MODEL_FILES) {
             File f = new File(modelDir, name);
-            if (!f.isFile() || f.length() <= 0L) return false;
+            if (!isValidModelFile(f, name)) return false;
         }
         return true;
     }
@@ -193,19 +204,26 @@ public final class ModelRepository {
         int n = 0;
         for (String name : CORE_MODEL_FILES) {
             File f = new File(modelDir, name);
-            if (f.isFile() && f.length() > 0L) n++;
+            if (isValidModelFile(f, name)) n++;
         }
         return n;
     }
 
     public static String describeMissingCoreFiles(File modelDir) {
         StringBuilder sb = new StringBuilder();
+        boolean sawLfsPointer = false;
         for (String name : CORE_MODEL_FILES) {
             File f = (modelDir != null) ? new File(modelDir, name) : null;
-            if (f == null || !f.isFile() || f.length() <= 0L) {
+            if (!isValidModelFile(f, name)) {
+                if (f != null && f.isFile() && f.length() > 0L && f.length() < 512L) {
+                    sawLfsPointer = true;
+                }
                 if (sb.length() > 0) sb.append(", ");
                 sb.append(name);
             }
+        }
+        if (sawLfsPointer) {
+            sb.append(" (unpulled Git LFS pointer detected — download the full .zip archive)");
         }
         return sb.toString();
     }
@@ -218,7 +236,7 @@ public final class ModelRepository {
         }
         for (String name : ALL_REQUIRED_FILES) {
             File f = new File(modelDir, name);
-            if (!f.isFile() || f.length() <= 0L) return false;
+            if (!isValidModelFile(f, name)) return false;
         }
         return true;
     }
@@ -237,7 +255,7 @@ public final class ModelRepository {
         StringBuilder missing = new StringBuilder();
         for (String name : ALL_REQUIRED_FILES) {
             File f = new File(dir, name);
-            if (f.isFile() && f.length() > 0L) {
+            if (isValidModelFile(f, name)) {
                 presentCount++;
                 totalBytes += f.length();
             } else {
@@ -251,8 +269,8 @@ public final class ModelRepository {
                     presentCount, totalBytes / (1024.0 * 1024.0), dir.getAbsolutePath());
         }
         return String.format(Locale.US,
-                "Model not installed (%d/6 files · Missing: %s)\nTip: Download %s on Hugging Face or import folder/files.",
-                presentCount, missing.toString(), getHfZipFileName(lang));
+                "Model not installed (%d/6 files · Missing: %s)\nPath: %s",
+                presentCount, missing.toString(), dir.getAbsolutePath());
     }
 
     /**
@@ -293,13 +311,24 @@ public final class ModelRepository {
     }
 
     /**
-     * Scores relative entry paths when an archive or parent folder contains both zh and en models:
-     * 2 = matches target language, 1 = neutral/flat, 0 = explicitly tagged for opposite language.
+     * Scores relative entry paths when an archive or parent folder contains multiple variants/languages:
+     * Penalizes non-streaming mnn-offline / onnx / int8 subtrees so unified streaming+offline mnn/ weights win,
+     * and prioritizes paths matching the target language.
      */
     private static int scorePathForLang(String entryPath, String lang) {
-        if (entryPath == null) return 1;
+        if (entryPath == null) return 2;
         String p = entryPath.replace('\\', '/').toLowerCase(Locale.US);
         boolean isEn = "en".equalsIgnoreCase(lang);
+
+        // Exclude ONNX / INT8-only / non-streaming mnn-offline subtrees when importing into dual-mode app
+        if (p.contains("/onnx/") || p.startsWith("onnx/")
+                || p.contains("/offline-int8/") || p.startsWith("offline-int8/")
+                || p.contains("/int8/") || p.startsWith("int8/")) {
+            return -1;
+        }
+        boolean isMnnOffline = p.contains("/mnn-offline/") || p.startsWith("mnn-offline/")
+                || p.contains("/offline/") || p.startsWith("offline/");
+        boolean isStreamingMnn = p.contains("/mnn/") || p.startsWith("mnn/");
 
         boolean hasZh = p.contains("/zh/") || p.startsWith("zh/")
                 || p.contains("-zh-") || p.contains("-zh.") || p.contains("-zh/")
@@ -310,15 +339,22 @@ public final class ModelRepository {
                 || p.contains("_en/") || p.contains("_en-") || p.contains("_en.")
                 || p.contains("english");
 
+        int langScore;
         if (isEn) {
-            if (hasEn && !hasZh) return 2;
-            if (hasZh && !hasEn) return 0;
-            return 1;
+            if (hasZh && !hasEn) return -1;
+            langScore = (hasEn && !hasZh) ? 4 : 2;
         } else {
-            if (hasZh && !hasEn) return 2;
-            if (hasEn && !hasZh) return 0;
-            return 1;
+            if (hasEn && !hasZh) return -1;
+            langScore = (hasZh && !hasEn) ? 4 : 2;
         }
+
+        if (isMnnOffline) {
+            return 0;
+        }
+        if (isStreamingMnn) {
+            return langScore + 2;
+        }
+        return langScore;
     }
 
     public static void downloadFromHuggingFace(
@@ -351,7 +387,7 @@ public final class ModelRepository {
             deleteRecursive(stagingDir);
             throw gateEx;
         } catch (IOException ignoredFallback) {
-            // Fall back to individual files if the single-file .zip bundle is unavailable
+            // Fall back to individual files under mnn/ if the single-file .zip bundle is unavailable
             deleteRecursive(stagingDir);
             stagingDir.mkdirs();
         }
@@ -361,20 +397,30 @@ public final class ModelRepository {
             for (int i = 0; i < totalFiles; i++) {
                 String fileName = ALL_REQUIRED_FILES[i];
                 boolean isOptionalRemoteDoc = "LICENSE".equals(fileName) || "NOTICE".equals(fileName);
-                String fileUrl = repoBase + "/resolve/main/" + fileName + "?download=true";
+                String primaryRel = isOptionalRemoteDoc ? fileName : ("mnn/" + fileName);
+                String primaryUrl = repoBase + "/resolve/main/" + primaryRel + "?download=true";
                 File outFile = new File(stagingDir, fileName);
 
                 try {
-                    downloadSingleUrl(fileUrl, cleanToken, outFile, fileName, i + 1, totalFiles, listener);
+                    downloadSingleUrl(primaryUrl, cleanToken, outFile, fileName, i + 1, totalFiles, listener);
                 } catch (HttpGateException gateEx) {
                     deleteRecursive(stagingDir);
                     throw gateEx;
                 } catch (IOException ioEx) {
-                    if (isOptionalRemoteDoc) {
-                        continue;
+                    if (!isOptionalRemoteDoc) {
+                        // Secondary fallback to root-level path for custom mirror layouts
+                        String rootUrl = repoBase + "/resolve/main/" + fileName + "?download=true";
+                        try {
+                            downloadSingleUrl(rootUrl, cleanToken, outFile, fileName, i + 1, totalFiles, listener);
+                            continue;
+                        } catch (HttpGateException gateEx2) {
+                            deleteRecursive(stagingDir);
+                            throw gateEx2;
+                        } catch (IOException ignoredRoot) {
+                        }
+                        deleteRecursive(stagingDir);
+                        throw ioEx;
                     }
-                    deleteRecursive(stagingDir);
-                    throw ioEx;
                 }
             }
         }
@@ -496,8 +542,9 @@ public final class ModelRepository {
             String canonical = normalizeModelFileName(dc.displayName);
             if (canonical == null) continue;
             int score = scorePathForLang(dc.relPath, lang);
+            if (score < 0) continue;
             Integer prev = bestScores.get(canonical);
-            if (prev != null && score < prev) continue;
+            if (prev != null && score <= prev) continue;
 
             File out = new File(stagingDir, canonical);
             try (InputStream in = cr.openInputStream(dc.uri)) {
@@ -651,6 +698,85 @@ public final class ModelRepository {
                 "Import source is missing required files: " + describeMissingCoreFiles(stagingDir));
     }
 
+    /**
+     * Channel 4: Scans /sdcard/Android/data/ai.voxnexus.asr.demo/files/models/{zh,en}/,
+     * automatically extracting a dropped .zip archive, normalizing browser duplicate filenames,
+     * or promoting weights pushed into a nested subfolder via `adb push`.
+     */
+    public static boolean scanAndNormalizeLocalModelDir(Context ctx, String lang) throws IOException {
+        File targetDir = getModelDir(ctx, lang);
+        if (!targetDir.exists()) {
+            targetDir.mkdirs();
+            return false;
+        }
+
+        // 1. Rename top-level duplicate filenames (e.g. "encoder (1).mnn" -> "encoder.mnn")
+        File[] topItems = targetDir.listFiles();
+        if (topItems != null) {
+            for (File f : topItems) {
+                if (!f.isFile()) continue;
+                String canonical = normalizeModelFileName(f.getName());
+                if (canonical != null && !canonical.equals(f.getName())) {
+                    File dst = new File(targetDir, canonical);
+                    if (!dst.exists() || dst.length() < minRequiredBytes(canonical)) {
+                        if (dst.exists()) dst.delete();
+                        f.renameTo(dst);
+                    }
+                }
+            }
+        }
+
+        if (hasCoreWeights(targetDir)) {
+            ensureCompanionLicenseFiles(ctx, targetDir, lang);
+            return true;
+        }
+
+        // 2. Check if user dropped a .zip directly into models/{zh,en}/
+        topItems = targetDir.listFiles();
+        if (topItems != null) {
+            for (File f : topItems) {
+                if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".zip") && f.length() > 10_000L) {
+                    importFromLocalPath(ctx, f, lang);
+                    if (hasCoreWeights(targetDir)) {
+                        f.delete();
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 3. Check if `adb push` created a nested subdirectory inside models/{zh,en}/
+        if (topItems != null) {
+            boolean hasSubdir = false;
+            for (File f : topItems) {
+                if (f.isDirectory() && !f.getName().startsWith(".")) {
+                    hasSubdir = true;
+                    break;
+                }
+            }
+            if (hasSubdir) {
+                File stagingDir = new File(targetDir.getParentFile(), targetDir.getName() + "_dirscan");
+                deleteRecursive(stagingDir);
+                stagingDir.mkdirs();
+                Map<String, Integer> bestScores = new HashMap<>();
+                collectLocalDirFiles(targetDir, "", 0, lang, stagingDir, bestScores);
+                if (hasCoreWeights(stagingDir)) {
+                    installStagingToTarget(ctx, stagingDir, targetDir, "Incomplete local model directory.");
+                    return true;
+                }
+                deleteRecursive(stagingDir);
+            }
+        }
+
+        return isModelCompleteWithLicenses(ctx, targetDir);
+    }
+
+    public static void removeInstalledModel(Context ctx, String lang) {
+        File dir = getModelDir(ctx, lang);
+        deleteRecursive(dir);
+        dir.mkdirs();
+    }
+
     private static void collectLocalDirFiles(
             File dir, String relPrefix, int depth, String lang,
             File stagingDir, Map<String, Integer> bestScores) throws IOException {
@@ -667,8 +793,9 @@ public final class ModelRepository {
                 String canonical = normalizeModelFileName(name);
                 if (canonical == null) continue;
                 int score = scorePathForLang(rel, lang);
+                if (score < 0) continue;
                 Integer prev = bestScores.get(canonical);
-                if (prev != null && score < prev) continue;
+                if (prev != null && score <= prev) continue;
                 copyFile(c, new File(stagingDir, canonical));
                 bestScores.put(canonical, score);
             }
@@ -750,8 +877,9 @@ public final class ModelRepository {
                 if (canonical == null) continue;
 
                 int score = scorePathForLang(rawEntryName, lang);
+                if (score < 0) continue;
                 Integer prev = bestScores.get(canonical);
-                if (prev != null && score < prev) continue;
+                if (prev != null && score <= prev) continue;
 
                 File out = new File(stagingDir, canonical);
                 if (!out.getCanonicalPath().startsWith(stagingCanonical)) {
@@ -807,38 +935,94 @@ public final class ModelRepository {
         if (all.length < 44) throw new IOException("Invalid WAV header");
         ByteBuffer bb = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
         int pos = 12;
+        int audioFmt = 1;
         int channels = 1;
         int sampleRate = 16000;
         int bitsPerSample = 16;
         while (pos + 8 <= all.length) {
             String cid = new String(all, pos, 4, StandardCharsets.US_ASCII);
             int csz = bb.getInt(pos + 4);
+            if (csz < 0) csz = all.length - (pos + 8);
             int dataStart = pos + 8;
             if ("fmt ".equals(cid) && csz >= 16 && dataStart + 16 <= all.length) {
+                audioFmt = bb.getShort(dataStart) & 0xFFFF;
                 channels = bb.getShort(dataStart + 2) & 0xFFFF;
                 sampleRate = bb.getInt(dataStart + 4);
                 bitsPerSample = bb.getShort(dataStart + 14) & 0xFFFF;
+                if (audioFmt == 0xFFFE && csz >= 40 && dataStart + 26 <= all.length) {
+                    audioFmt = bb.getShort(dataStart + 24) & 0xFFFF;
+                }
             } else if ("data".equals(cid)) {
                 int avail = Math.min(csz, all.length - dataStart);
-                if (bitsPerSample != 16 || channels <= 0) {
-                    throw new IOException("Expected 16-bit PCM WAV");
+                if (channels <= 0 || sampleRate <= 0) {
+                    throw new IOException("Invalid channel/sampleRate in WAV");
                 }
-                int frames = avail / (2 * channels);
-                short[] mono = new short[frames];
-                for (int i = 0; i < frames; i++) {
-                    int acc = 0;
-                    for (int c = 0; c < channels; c++) {
-                        acc += bb.getShort(dataStart + (i * channels + c) * 2);
+                float[] mono;
+                if (audioFmt == 1 && bitsPerSample == 16) {
+                    int frames = avail / (2 * channels);
+                    mono = new float[frames];
+                    for (int i = 0; i < frames; i++) {
+                        float acc = 0.0f;
+                        for (int c = 0; c < channels; c++) {
+                            acc += bb.getShort(dataStart + (i * channels + c) * 2) / 32768.0f;
+                        }
+                        mono[i] = acc / channels;
                     }
-                    mono[i] = (short) (acc / channels);
+                } else if (audioFmt == 1 && bitsPerSample == 24) {
+                    int frames = avail / (3 * channels);
+                    mono = new float[frames];
+                    for (int i = 0; i < frames; i++) {
+                        float acc = 0.0f;
+                        for (int c = 0; c < channels; c++) {
+                            int p = dataStart + (i * channels + c) * 3;
+                            int s = (all[p] & 0xFF) | ((all[p + 1] & 0xFF) << 8) | (all[p + 2] << 16);
+                            acc += s / 8388608.0f;
+                        }
+                        mono[i] = acc / channels;
+                    }
+                } else if (audioFmt == 1 && bitsPerSample == 8) {
+                    int frames = avail / channels;
+                    mono = new float[frames];
+                    for (int i = 0; i < frames; i++) {
+                        float acc = 0.0f;
+                        for (int c = 0; c < channels; c++) {
+                            acc += ((all[dataStart + (i * channels + c)] & 0xFF) - 128) / 128.0f;
+                        }
+                        mono[i] = acc / channels;
+                    }
+                } else if (audioFmt == 3 && bitsPerSample == 32) {
+                    int frames = avail / (4 * channels);
+                    mono = new float[frames];
+                    for (int i = 0; i < frames; i++) {
+                        float acc = 0.0f;
+                        for (int c = 0; c < channels; c++) {
+                            acc += bb.getFloat(dataStart + (i * channels + c) * 4);
+                        }
+                        mono[i] = Math.max(-1.0f, Math.min(1.0f, acc / channels));
+                    }
+                } else {
+                    throw new IOException("Unsupported WAV format (fmt=" + audioFmt + ", bits=" + bitsPerSample + ")");
                 }
-                if (sampleRate == 16000) return mono;
+
+                if (sampleRate == 16000) {
+                    short[] out = new short[mono.length];
+                    for (int i = 0; i < mono.length; i++) {
+                        int v = Math.round(Math.max(-1.0f, Math.min(1.0f, mono[i])) * 32767.0f);
+                        out[i] = (short) v;
+                    }
+                    return out;
+                }
                 double ratio = (double) sampleRate / 16000.0;
                 int outLen = (int) (mono.length / ratio);
                 short[] resampled = new short[outLen];
                 for (int i = 0; i < outLen; i++) {
-                    int idx = Math.min((int) (i * ratio), mono.length - 1);
-                    resampled[i] = mono[idx];
+                    double srcPos = i * ratio;
+                    int idx = Math.min((int) srcPos, Math.max(0, mono.length - 1));
+                    int next = Math.min(idx + 1, Math.max(0, mono.length - 1));
+                    float frac = (float) (srcPos - idx);
+                    float interp = mono[idx] * (1.0f - frac) + mono[next] * frac;
+                    int v = Math.round(Math.max(-1.0f, Math.min(1.0f, interp)) * 32767.0f);
+                    resampled[i] = (short) v;
                 }
                 return resampled;
             }

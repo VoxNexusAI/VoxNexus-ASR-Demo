@@ -24,7 +24,7 @@ flowchart TD
     MIC["WinMM Live Audio (waveInOpen 16 kHz 16-bit Mono · 4x 60 ms Ring Buffers)"]
     ENGINE["Sherpa-MNN C API (libsherpa-mnn-c-api.dll + libMNN.dll)"]
     VAD["Bundled Silero VAD (vad\\silero_vad.mnn · MIT)"]
-    TELEM["Win32 Process Telemetry (K32GetProcessMemoryInfo WorkingSet & GetProcessTimes CPU %)"]
+    TELEM["Win32 Telemetry (GetProcessMemoryInfo ASR Avg/Peak, GetProcessTimes & GlobalMemoryStatusEx / GetSystemTimes)"]
 
     UI --> MODEL
     UI --> MIC
@@ -64,18 +64,18 @@ flowchart TD
    - **Channel 1 — Import `.zip` Bundle *(Recommended)***: Download `VoxNexus-ASR-zh-mnn.zip` (`29.51 MiB`) or `VoxNexus-ASR-en-mnn.zip` (`24.50 MiB`) in your browser and click **`Import ZH-28M .zip...`** / **`Import EN-24M .zip...`**.
    - **Channel 2 — Download Directly via `WinHTTP` (`HF_TOKEN`)**: Copy a Read-scoped Hugging Face token (`hf_...` from `https://huggingface.co/settings/tokens`), click **`Paste`**, and click **`Download ZH-28M`** or **`Download EN-24M`**.
    - **Channel 3 — Select Unzipped Model Folder**: Choose a local folder containing `encoder.mnn`, `decoder.mnn`, `joiner.mnn`, and `tokens.txt` via `SHBrowseForFolderW`.
-   - **Channel 4 — Rescan `%LOCALAPPDATA%`**: Place model files into `%LOCALAPPDATA%\VoxNexusOpenASR\models\{zh,en}\` in File Explorer and click **`Rescan Local Directory`**.
+   - **Channel 4 — Local `%LOCALAPPDATA%` Drop Directory**: Place model files or `.zip` bundles into `%LOCALAPPDATA%\VoxNexusOpenASR\models\{zh,en}\` (`Open Drop Folder`) and click **`Rescan Folder`** (or **`Clear Models`** to reset installed weights).
 
 ![VoxNexus OpenASR Windows Model Manager](../docs/screenshots/windows_model_manager.png)
 
 ### Step 2: Run Streaming (`60 ms`) & Offline Speech Recognition
 
-1. Choose **`Chinese (ZH-28M)`** or **`English (EN-24M)`**, select **`Streaming (60 ms)`** or **`Offline File`**, and pick CPU thread count (**`1T`**, **`2T`**, or **`4T`**).
+1. Choose **`Chinese (ZH-28M)`** or **`English (EN-24M)`**, select **`Streaming (60 ms)`** or **`Offline File`**, and pick CPU thread count (**`1T`**, **`2T`**, or **`4T`**). Language, mode, and thread selectors automatically lock while microphone capture or WAV decoding is active and reset run metrics when switched while idle.
 2. Click any audio action:
    - **`Start Live Mic`**: Captures real-time `16 kHz` 16-bit mono PCM microphone audio via Windows `waveInOpen` (`60 ms` double/ring-buffered frames) with `Silero VAD` endpointing.
-   - **`Sample (4.0s)`**: Runs the bundled `4.00 s` `16 kHz` reference speech clip (`samples\sample_zh_16k.wav` or `samples\sample_en_16k.wav`).
-   - **`Stream WAV...` / `Select WAV...`**: Transcribes any local `.wav` file via `GetOpenFileNameW`.
-3. Monitor the 4-metric Windows telemetry HUD: **`RTF`**, **`FIRST TOKEN (TTFT)`** / **`DECODE LATENCY`**, **`MEMORY (WS)`** (`K32GetProcessMemoryInfo` `WorkingSetSize`), and **`CPU LOAD %`** (`GetProcessTimes` kernel + user delta).
+   - **`Sample (4.0s)` / `Transcribe Sample (4.0s)`**: Runs the bundled `4.00 s` `16 kHz` reference speech clip (`samples\sample_zh_16k.wav` or `samples\sample_en_16k.wav`).
+   - **`Stream WAV...` / `Select WAV File...`**: Transcribes any local `.wav` file via `GetOpenFileNameW`.
+3. Monitor the 4-card Windows telemetry HUD separating isolated ASR inference (`Avg · Peak`) from live `1.0 s` system load: **`RTF`**, **`FIRST TOKEN (TTFT)`** / **`DECODE LATENCY`**, **`ASR MEMORY`** (`GetProcessMemoryInfo` minus Win32 GDI+ UI shell baseline vs. `GlobalMemoryStatusEx` system RAM), and **`ASR CPU LOAD`** (`GetProcessTimes` normalized `0–100%` across `SYSTEM_INFO.dwNumberOfProcessors` cores vs. `GetSystemTimes` `Sys Other` CPU).
 
 #### Chinese Streaming (`60 ms` Chunks + `Silero VAD`)
 

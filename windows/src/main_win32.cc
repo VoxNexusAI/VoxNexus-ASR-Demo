@@ -22,6 +22,7 @@
 #include <winhttp.h>
 #include <gdiplus.h>
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,8 +50,6 @@ namespace {
 constexpr const char *kAppVersion = "0.1.0";
 constexpr const char *kMnnVersion = "3.6.2";
 constexpr const wchar_t *kHfOrgUrlW = L"https://huggingface.co/voxnexusai";
-constexpr const wchar_t *kHfZhRepoUrlW = L"https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1";
-constexpr const wchar_t *kHfEnRepoUrlW = L"https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1";
 constexpr const wchar_t *kHfZhZipUrlW =
     L"https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1/resolve/main/VoxNexus-ASR-zh-mnn.zip";
 constexpr const wchar_t *kHfEnZipUrlW =
@@ -59,9 +58,97 @@ constexpr const wchar_t *kCommercialUrlW = L"https://voxnexus.ai/community-licen
 
 constexpr UINT WM_VN_UI_TASK = WM_APP + 10;
 constexpr UINT_PTR TIMER_AUTORUN = 1001;
+constexpr UINT_PTR TIMER_SYS_TELEM = 1002;
+constexpr UINT_PTR TIMER_INIT_PRELOAD = 1003;
 
 enum class AsrLang { kZh = 0, kEn = 1 };
 enum class AsrMode { kStreaming = 0, kOffline = 1 };
+
+int GetWinLogicalCores() {
+  SYSTEM_INFO si;
+  memset(&si, 0, sizeof(si));
+  GetSystemInfo(&si);
+  return (si.dwNumberOfProcessors > 0) ? static_cast<int>(si.dwNumberOfProcessors) : 1;
+}
+
+uint64_t MonotonicNs() {
+  static uint64_t freq = []() -> uint64_t {
+    LARGE_INTEGER f;
+    if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+      return static_cast<uint64_t>(f.QuadPart);
+    }
+    return 1000000ULL;
+  }();
+  LARGE_INTEGER counter;
+  QueryPerformanceCounter(&counter);
+  uint64_t c = static_cast<uint64_t>(counter.QuadPart);
+  return (c / freq) * 1000000000ULL + ((c % freq) * 1000000000ULL) / freq;
+}
+
+double MonotonicMs() {
+  return static_cast<double>(MonotonicNs()) * 1e-6;
+}
+
+uint64_t ProcessCpuTimeNs() {
+  FILETIME ft_create, ft_exit, ft_kernel, ft_user;
+  if (!GetProcessTimes(GetCurrentProcess(), &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+    return 0;
+  }
+  ULARGE_INTEGER k, u;
+  k.LowPart = ft_kernel.dwLowDateTime;
+  k.HighPart = ft_kernel.dwHighDateTime;
+  u.LowPart = ft_user.dwLowDateTime;
+  u.HighPart = ft_user.dwHighDateTime;
+  // FILETIME ticks are 100-nanosecond intervals
+  return (k.QuadPart + u.QuadPart) * 100ULL;
+}
+
+void ReadWinHostCpuTicks(uint64_t *out_busy, uint64_t *out_total) {
+  if (out_busy) *out_busy = 0;
+  if (out_total) *out_total = 0;
+  FILETIME ft_idle, ft_kernel, ft_user;
+  if (!GetSystemTimes(&ft_idle, &ft_kernel, &ft_user)) return;
+  ULARGE_INTEGER id, k, u;
+  id.LowPart = ft_idle.dwLowDateTime;
+  id.HighPart = ft_idle.dwHighDateTime;
+  k.LowPart = ft_kernel.dwLowDateTime;
+  k.HighPart = ft_kernel.dwHighDateTime;
+  u.LowPart = ft_user.dwLowDateTime;
+  u.HighPart = ft_user.dwHighDateTime;
+  // On Win32, kernelTime includes idleTime
+  uint64_t total = k.QuadPart + u.QuadPart;
+  uint64_t busy = (total >= id.QuadPart) ? (total - id.QuadPart) : 0ULL;
+  if (out_busy) *out_busy = busy;
+  if (out_total) *out_total = total;
+}
+
+void ReadWinSystemMemoryGb(double *out_used_gb, double *out_total_gb) {
+  if (out_used_gb) *out_used_gb = 0.0;
+  if (out_total_gb) *out_total_gb = 0.0;
+  MEMORYSTATUSEX ms;
+  memset(&ms, 0, sizeof(ms));
+  ms.dwLength = sizeof(ms);
+  if (!GlobalMemoryStatusEx(&ms)) return;
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  uint64_t used = (ms.ullTotalPhys >= ms.ullAvailPhys) ? (ms.ullTotalPhys - ms.ullAvailPhys) : 0ULL;
+  if (out_total_gb) *out_total_gb = static_cast<double>(ms.ullTotalPhys) / kGiB;
+  if (out_used_gb) *out_used_gb = static_cast<double>(used) / kGiB;
+}
+
+void ReadWinRawProcessMemMb(double *out_priv_mb, double *out_ws_mb) {
+  if (out_priv_mb) *out_priv_mb = 0.0;
+  if (out_ws_mb) *out_ws_mb = 0.0;
+  PROCESS_MEMORY_COUNTERS_EX pmc;
+  memset(&pmc, 0, sizeof(pmc));
+  pmc.cb = sizeof(pmc);
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                              reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
+                              sizeof(pmc))) {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    if (out_priv_mb) *out_priv_mb = static_cast<double>(pmc.PrivateUsage) / kMiB;
+    if (out_ws_mb) *out_ws_mb = static_cast<double>(pmc.WorkingSetSize) / kMiB;
+  }
+}
 
 struct TelemetrySnapshot {
   double cold_load_ms = 0.0;
@@ -69,10 +156,136 @@ struct TelemetrySnapshot {
   double decode_ms = 0.0;
   double audio_sec = 0.0;
   double rtf = 0.0;
+
+  // ASR-isolated Memory (excludes Win32 GDI+ UI shell & OS RAM)
+  double asr_mem_current_mb = 0.0;
+  double asr_mem_avg_mb = 0.0;
+  double asr_mem_peak_mb = 0.0;
+  double ui_shell_mb = 0.0;
   double mem_ws_mb = 0.0;
+
+  // ASR-isolated CPU (0-100% normalized to total logical cores)
+  double asr_cpu_current_pct = 0.0;
+  double asr_cpu_avg_pct = 0.0;
+  double asr_cpu_peak_pct = 0.0;
   double cpu_percent = 0.0;
+
+  // System-wide Load (excluding ASR inference)
+  double sys_cpu_other_pct = 0.0;
+  int sys_logical_cores = GetWinLogicalCores();
+  double sys_mem_used_gb = 0.0;
+  double sys_mem_total_gb = 0.0;
+
   int vad_segments = 0;
   bool has_run = false;
+  bool last_run_was_file = false;
+};
+
+struct PerfFinalizeResult {
+  double cpu_avg_pct = 0.0;
+  double cpu_peak_pct = 0.0;
+  double mem_avg_mb = 0.0;
+  double mem_peak_mb = 0.0;
+  bool has_sys_other = false;
+  double sys_other_cpu_pct = 0.0;
+};
+
+class InferencePerfTracker {
+ public:
+  explicit InferencePerfTracker(double initial_asr_mem_mb)
+      : n_cores_(static_cast<double>(std::max(1, GetWinLogicalCores()))),
+        start_wall_ns_(MonotonicNs()),
+        start_proc_cpu_ns_(ProcessCpuTimeNs()),
+        win_start_wall_ns_(start_wall_ns_),
+        win_start_proc_cpu_ns_(start_proc_cpu_ns_),
+        mem_sum_mb_(initial_asr_mem_mb),
+        mem_peak_mb_(initial_asr_mem_mb) {
+    ReadWinHostCpuTicks(&start_host_busy_, &start_host_total_);
+  }
+
+  template <typename MemFn>
+  void SampleIfDue(MemFn &&read_asr_mem_mb, uint64_t min_window_ns = 5000000ULL) {
+    uint64_t now_w = MonotonicNs();
+    if (now_w < win_start_wall_ns_ || (now_w - win_start_wall_ns_) < min_window_ns) {
+      return;
+    }
+    uint64_t now_p = ProcessCpuTimeNs();
+    double dt_w = static_cast<double>(now_w - win_start_wall_ns_);
+    double dt_p = static_cast<double>(now_p >= win_start_proc_cpu_ns_
+                                          ? (now_p - win_start_proc_cpu_ns_)
+                                          : 0ULL);
+    double win_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores_)) * 100.0));
+    if (win_pct > cpu_peak_pct_) {
+      cpu_peak_pct_ = win_pct;
+    }
+    double m = read_asr_mem_mb();
+    mem_sum_mb_ += m;
+    ++mem_count_;
+    if (m > mem_peak_mb_) {
+      mem_peak_mb_ = m;
+    }
+    win_start_wall_ns_ = now_w;
+    win_start_proc_cpu_ns_ = now_p;
+  }
+
+  PerfFinalizeResult Finalize(double final_asr_mem_mb) {
+    uint64_t end_w = MonotonicNs();
+    uint64_t end_p = ProcessCpuTimeNs();
+    if (end_w > win_start_wall_ns_ && (end_w - win_start_wall_ns_) >= 2000000ULL) {
+      double dt_w = static_cast<double>(end_w - win_start_wall_ns_);
+      double dt_p = static_cast<double>(end_p >= win_start_proc_cpu_ns_
+                                            ? (end_p - win_start_proc_cpu_ns_)
+                                            : 0ULL);
+      double win_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores_)) * 100.0));
+      if (win_pct > cpu_peak_pct_) {
+        cpu_peak_pct_ = win_pct;
+      }
+    }
+    mem_sum_mb_ += final_asr_mem_mb;
+    ++mem_count_;
+    if (final_asr_mem_mb > mem_peak_mb_) {
+      mem_peak_mb_ = final_asr_mem_mb;
+    }
+
+    double total_dt_w =
+        static_cast<double>(std::max<uint64_t>(1ULL, end_w >= start_wall_ns_ ? (end_w - start_wall_ns_) : 1ULL));
+    double total_dt_p =
+        static_cast<double>(end_p >= start_proc_cpu_ns_ ? (end_p - start_proc_cpu_ns_) : 0ULL);
+    double avg_cpu = std::min(100.0, std::max(0.0, (total_dt_p / (total_dt_w * n_cores_)) * 100.0));
+    double peak_cpu = std::max(cpu_peak_pct_, avg_cpu);
+    double avg_mem = mem_sum_mb_ / static_cast<double>(std::max(1, mem_count_));
+    double peak_mem = std::max(mem_peak_mb_, avg_mem);
+
+    PerfFinalizeResult out;
+    out.cpu_avg_pct = avg_cpu;
+    out.cpu_peak_pct = peak_cpu;
+    out.mem_avg_mb = avg_mem;
+    out.mem_peak_mb = peak_mem;
+
+    uint64_t hb1 = 0, ht1 = 0;
+    ReadWinHostCpuTicks(&hb1, &ht1);
+    if (ht1 > start_host_total_) {
+      double db = static_cast<double>(hb1 >= start_host_busy_ ? (hb1 - start_host_busy_) : 0ULL);
+      double dt = static_cast<double>(ht1 - start_host_total_);
+      double host_total_pct = std::min(100.0, std::max(0.0, (db / dt) * 100.0));
+      out.has_sys_other = true;
+      out.sys_other_cpu_pct = std::max(0.0, host_total_pct - avg_cpu);
+    }
+    return out;
+  }
+
+ private:
+  double n_cores_ = 1.0;
+  uint64_t start_wall_ns_ = 0;
+  uint64_t start_proc_cpu_ns_ = 0;
+  uint64_t win_start_wall_ns_ = 0;
+  uint64_t win_start_proc_cpu_ns_ = 0;
+  uint64_t start_host_busy_ = 0;
+  uint64_t start_host_total_ = 0;
+  double cpu_peak_pct_ = 0.0;
+  double mem_sum_mb_ = 0.0;
+  int mem_count_ = 1;
+  double mem_peak_mb_ = 0.0;
 };
 
 struct CaseResult {
@@ -126,17 +339,6 @@ std::string WideToUtf8(const std::wstring &w) {
   return out;
 }
 
-double MonotonicMs() {
-  static LARGE_INTEGER freq = []() {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return f;
-  }();
-  LARGE_INTEGER counter;
-  QueryPerformanceCounter(&counter);
-  return static_cast<double>(counter.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-}
-
 std::string Iso8601UtcNow() {
   SYSTEMTIME st;
   GetSystemTime(&st);
@@ -154,6 +356,13 @@ std::string TrimString(const std::string &s) {
     --e;
   }
   return s.substr(b, e - b);
+}
+
+std::string ToLowerAscii(std::string s) {
+  for (char &c : s) {
+    c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  }
+  return s;
 }
 
 std::string BaseName(const std::string &p) {
@@ -230,6 +439,7 @@ bool MkdirRecursiveUtf8(const std::string &dir_utf8) {
 }
 
 bool CopyFileUtf8(const std::string &src, const std::string &dst) {
+  if (src == dst) return true;
   std::wstring ws = Utf8ToWide(src);
   std::wstring wd = Utf8ToWide(dst);
   return CopyFileW(ws.c_str(), wd.c_str(), FALSE) != 0;
@@ -261,30 +471,6 @@ bool WriteTextFileUtf8(const std::string &path, const std::string &content) {
   size_t nw = fwrite(content.data(), 1, content.size(), fp);
   fclose(fp);
   return nw == content.size();
-}
-
-double ReadWinWorkingSetMb() {
-  PROCESS_MEMORY_COUNTERS pmc;
-  memset(&pmc, 0, sizeof(pmc));
-  pmc.cb = sizeof(pmc);
-  if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
-    return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
-  }
-  return 0.0;
-}
-
-double ReadWinProcessCpuTimeMs() {
-  FILETIME ft_create, ft_exit, ft_kernel, ft_user;
-  if (!GetProcessTimes(GetCurrentProcess(), &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
-    return 0.0;
-  }
-  ULARGE_INTEGER k, u;
-  k.LowPart = ft_kernel.dwLowDateTime;
-  k.HighPart = ft_kernel.dwHighDateTime;
-  u.LowPart = ft_user.dwLowDateTime;
-  u.HighPart = ft_user.dwHighDateTime;
-  // FILETIME ticks are 100-nanosecond intervals (10,000 ticks per ms)
-  return static_cast<double>(k.QuadPart + u.QuadPart) / 10000.0;
 }
 
 bool LoadWavMono16kUtf8(const std::string &path, std::vector<float> *out_samples, std::string *err) {
@@ -449,6 +635,36 @@ void FillGradRoundRect(Gdiplus::Graphics &g, float x, float y, float w, float h,
     Gdiplus::Pen pen(border, 1.0f);
     g.DrawPath(&pen, &path);
   }
+}
+
+void DrawFitStringLeft(Gdiplus::Graphics &g,
+                       const std::wstring &txt,
+                       const Gdiplus::FontFamily *fam,
+                       float base_px,
+                       float min_px,
+                       int style,
+                       const Gdiplus::RectF &rc,
+                       const Gdiplus::Brush *brush) {
+  if (txt.empty() || !fam || !brush) return;
+  Gdiplus::StringFormat sf;
+  sf.SetAlignment(Gdiplus::StringAlignmentNear);
+  sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+  sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+  sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+
+  float sz = base_px;
+  while (sz > min_px) {
+    Gdiplus::Font test_font(fam, sz, style, Gdiplus::UnitPixel);
+    Gdiplus::RectF bound;
+    g.MeasureString(txt.c_str(), -1, &test_font, Gdiplus::PointF(0.0f, 0.0f), &bound);
+    if (bound.Width <= rc.Width + 2.0f) {
+      g.DrawString(txt.c_str(), -1, &test_font, rc, &sf, brush);
+      return;
+    }
+    sz -= 0.5f;
+  }
+  Gdiplus::Font min_font(fam, min_px, style, Gdiplus::UnitPixel);
+  g.DrawString(txt.c_str(), -1, &min_font, rc, &sf, brush);
 }
 
 std::unique_ptr<Gdiplus::FontFamily> PickFontFamily(const std::vector<const wchar_t *> &names,
@@ -705,7 +921,17 @@ enum ModalHitId {
   MHIT_DL_EN,
   MHIT_DIR_ZH,
   MHIT_DIR_EN,
-  MHIT_RESCAN
+  MHIT_OPEN_DROP,
+  MHIT_RESCAN,
+  MHIT_CLEAR_MODELS
+};
+
+struct WinMemBreakdown {
+  double asr_mb = 0.0;
+  double ui_shell_mb = 0.0;
+  double total_metric_mb = 0.0;
+  double ws_mb = 0.0;
+  bool is_loaded = false;
 };
 
 class OpenAsrWinApp {
@@ -736,6 +962,15 @@ class OpenAsrWinApp {
         logo_bmp_.reset();
       }
     }
+
+    telemetry_.sys_logical_cores = GetWinLogicalCores();
+    ReadWinHostCpuTicks(&prev_host_busy_ticks_, &prev_host_total_ticks_);
+    prev_monotonic_ns_ = MonotonicNs();
+    prev_proc_cpu_ns_ = ProcessCpuTimeNs();
+    double used_gb = 0.0, total_gb = 0.0;
+    ReadWinSystemMemoryGb(&used_gb, &total_gb);
+    telemetry_.sys_mem_used_gb = used_gb;
+    telemetry_.sys_mem_total_gb = total_gb;
   }
 
   ~OpenAsrWinApp() {
@@ -773,10 +1008,21 @@ class OpenAsrWinApp {
     ShowWindow(hwnd_main_, nCmdShow);
     UpdateWindow(hwnd_main_);
 
-    if (!cli_.import_zip_zh.empty() || !cli_.import_zip_en.empty() ||
+    // Calibrate process memory metric & GDI+ UI shell baseline after initial paint
+    CalibrateMemoryMetricAndBaseline();
+    RefreshSystemMemorySnapshot();
+    InvalidateRect(hwnd_main_, nullptr, FALSE);
+
+    SetTimer(hwnd_main_, TIMER_SYS_TELEM, 1000, nullptr);
+
+    bool has_cli_automation =
+        !cli_.import_zip_zh.empty() || !cli_.import_zip_en.empty() ||
         !cli_.autorun.empty() || !cli_.screenshot_main.empty() ||
-        !cli_.screenshot_models.empty()) {
+        !cli_.screenshot_models.empty();
+    if (has_cli_automation) {
       SetTimer(hwnd_main_, TIMER_AUTORUN, 180, nullptr);
+    } else {
+      SetTimer(hwnd_main_, TIMER_INIT_PRELOAD, 150, nullptr);
     }
     return true;
   }
@@ -784,6 +1030,166 @@ class OpenAsrWinApp {
   int exit_code() const { return exit_code_; }
 
  private:
+  bool IsConfigLocked() const {
+    return mic_running_.load() || busy_.load();
+  }
+
+  HWND ActiveOwnerHwnd() const {
+    if (hwnd_modal_ && IsWindow(hwnd_modal_)) return hwnd_modal_;
+    return hwnd_main_;
+  }
+
+  void CalibrateMemoryMetricAndBaseline() {
+    double priv_mb = 0.0, ws_mb = 0.0;
+    ReadWinRawProcessMemMb(&priv_mb, &ws_mb);
+    if (!mem_metric_calibrated_.exchange(true)) {
+      // Prefer PrivateUsage when realistic; fall back to WorkingSetSize if Wine
+      // reserves large virtual address commit in PrivateUsage.
+      use_private_usage_.store(priv_mb > 1.0 && ws_mb > 0.0 && priv_mb <= ws_mb * 2.2);
+    }
+    double chosen = use_private_usage_.load() ? priv_mb : ws_mb;
+    RecordUiBaselineIfUnloaded(chosen);
+  }
+
+  double ReadSelectedProcessMemMb(double *out_ws_mb) const {
+    double priv_mb = 0.0, ws_mb = 0.0;
+    ReadWinRawProcessMemMb(&priv_mb, &ws_mb);
+    if (out_ws_mb) *out_ws_mb = ws_mb;
+    if (use_private_usage_.load() && priv_mb > 0.0) {
+      return priv_mb;
+    }
+    return ws_mb;
+  }
+
+  void RecordUiBaselineIfUnloaded(double proc_mb) {
+    if (proc_mb <= 0.0 || engine_loaded_.load()) return;
+    double cur = ui_shell_mb_.load();
+    if (cur <= 0.0 || proc_mb < cur) {
+      ui_shell_mb_.store(proc_mb);
+    }
+  }
+
+  WinMemBreakdown CurrentMemoryBreakdown() const {
+    double ws_mb = 0.0;
+    double total = ReadSelectedProcessMemMb(&ws_mb);
+    double base = ui_shell_mb_.load();
+    if (!engine_loaded_.load()) {
+      double shell = (base > 0.0) ? std::min(base, total) : total;
+      return {0.0, shell, total, ws_mb, false};
+    }
+    double shell = (base > 0.0) ? std::min(base, total) : 0.0;
+    double asr = std::max(0.0, total - shell);
+    return {asr, shell, total, ws_mb, true};
+  }
+
+  void RefreshSystemMemorySnapshot() {
+    WinMemBreakdown mem = CurrentMemoryBreakdown();
+    double used_gb = 0.0, total_gb = 0.0;
+    ReadWinSystemMemoryGb(&used_gb, &total_gb);
+    telemetry_.asr_mem_current_mb = mem.asr_mb;
+    telemetry_.ui_shell_mb = mem.ui_shell_mb;
+    telemetry_.mem_ws_mb = mem.ws_mb;
+    telemetry_.sys_mem_used_gb = std::max(0.0, used_gb - mem.asr_mb / 1024.0);
+    telemetry_.sys_mem_total_gb = total_gb;
+    telemetry_.sys_logical_cores = GetWinLogicalCores();
+  }
+
+  void PollSystemTelemetryTick() {
+    const double n_cores = static_cast<double>(std::max(1, GetWinLogicalCores()));
+    uint64_t hb = 0, ht = 0;
+    ReadWinHostCpuTicks(&hb, &ht);
+    uint64_t now_w = MonotonicNs();
+    uint64_t now_p = ProcessCpuTimeNs();
+
+    double proc_all_pct = 0.0;
+    if (now_w > prev_monotonic_ns_) {
+      double dt_w = static_cast<double>(now_w - prev_monotonic_ns_);
+      double dt_p = static_cast<double>(now_p >= prev_proc_cpu_ns_ ? (now_p - prev_proc_cpu_ns_) : 0ULL);
+      proc_all_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores)) * 100.0));
+    }
+    if (ht > prev_host_total_ticks_) {
+      double db = static_cast<double>(hb >= prev_host_busy_ticks_ ? (hb - prev_host_busy_ticks_) : 0ULL);
+      double dt = static_cast<double>(ht - prev_host_total_ticks_);
+      double host_total_pct = std::min(100.0, std::max(0.0, (db / dt) * 100.0));
+      latest_sys_cpu_other_pct_ = std::max(0.0, host_total_pct - proc_all_pct);
+    }
+    prev_host_busy_ticks_ = hb;
+    prev_host_total_ticks_ = ht;
+    prev_monotonic_ns_ = now_w;
+    prev_proc_cpu_ns_ = now_p;
+
+    telemetry_.sys_cpu_other_pct = latest_sys_cpu_other_pct_;
+    RefreshSystemMemorySnapshot();
+    if (!mic_running_.load() && !busy_.load()) {
+      telemetry_.asr_cpu_current_pct = 0.0;
+    }
+    if (hwnd_main_) {
+      InvalidateRect(hwnd_main_, nullptr, FALSE);
+    }
+  }
+
+  void ResetRunTelemetryForConfigChange() {
+    telemetry_.first_token_ms = 0.0;
+    telemetry_.decode_ms = 0.0;
+    telemetry_.audio_sec = 0.0;
+    telemetry_.rtf = 0.0;
+    telemetry_.asr_cpu_current_pct = 0.0;
+    telemetry_.asr_cpu_avg_pct = 0.0;
+    telemetry_.asr_cpu_peak_pct = 0.0;
+    telemetry_.cpu_percent = 0.0;
+    telemetry_.asr_mem_avg_mb = 0.0;
+    telemetry_.asr_mem_peak_mb = 0.0;
+    telemetry_.vad_segments = 0;
+    telemetry_.has_run = false;
+    telemetry_.last_run_was_file = false;
+    tx_source_tag_ = "Idle";
+    RefreshSystemMemorySnapshot();
+  }
+
+  void ApplyIncomingTelemetry(const TelemetrySnapshot &incoming) {
+    TelemetrySnapshot merged = incoming;
+    if (merged.sys_cpu_other_pct <= 0.0 && latest_sys_cpu_other_pct_ > 0.0) {
+      merged.sys_cpu_other_pct = latest_sys_cpu_other_pct_;
+    } else if (merged.sys_cpu_other_pct > 0.0) {
+      latest_sys_cpu_other_pct_ = merged.sys_cpu_other_pct;
+    }
+    telemetry_ = merged;
+  }
+
+  void PreloadActiveModelAsync() {
+    if (IsConfigLocked()) return;
+    ModelStatus st = QueryModelStatus(selected_lang_);
+    if (!st.installed) {
+      RefreshSystemMemorySnapshot();
+      if (hwnd_main_) InvalidateRect(hwnd_main_, nullptr, FALSE);
+      return;
+    }
+    AsrLang lang = selected_lang_;
+    int threads = num_threads_;
+    std::thread([this, lang, threads]() {
+      std::string err;
+      bool ok = EnsureEngineLoaded(lang, threads, &err);
+      double load_ms = last_cold_load_ms_;
+      PostUiTask([this, ok, lang, threads, load_ms, err]() {
+        if (shutting_down_.load()) return;
+        if (ok) {
+          telemetry_.cold_load_ms = load_ms;
+          RefreshSystemMemorySnapshot();
+          if (!IsConfigLocked()) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "Loaded %s (%dT) in %.1f ms.",
+                     lang == AsrLang::kZh ? "VoxNexus-ASR-zh-28M-v1" : "VoxNexus-ASR-en-24M-v1",
+                     threads, load_ms);
+            footer_status_ = msg;
+          }
+        } else if (!err.empty()) {
+          footer_status_ = err;
+        }
+        if (hwnd_main_) InvalidateRect(hwnd_main_, nullptr, FALSE);
+      });
+    }).detach();
+  }
+
   void ResolvePaths() {
     wchar_t mod_buf[2048] = {0};
     DWORD n = GetModuleFileNameW(nullptr, mod_buf, 2047);
@@ -810,7 +1216,7 @@ class OpenAsrWinApp {
       }
     }
 
-    modal_feedback_ = "Local store: " + model_root_;
+    modal_feedback_ = "Local drop folder: " + model_root_ + "\\{zh,en}";
   }
 
   std::string FindResource(const std::string &name) const {
@@ -871,7 +1277,26 @@ class OpenAsrWinApp {
     }
   }
 
+  static std::string CanonicalModelFilename(const std::string &name) {
+    std::string lower = ToLowerAscii(name);
+    if (lower.size() >= 4 && lower.rfind(".mnn") == lower.size() - 4) {
+      if (lower.find("encoder") == 0) return "encoder.mnn";
+      if (lower.find("decoder") == 0) return "decoder.mnn";
+      if (lower.find("joiner") == 0) return "joiner.mnn";
+    }
+    if (lower.size() >= 4 && lower.rfind(".txt") == lower.size() - 4) {
+      if (lower.find("tokens") == 0) return "tokens.txt";
+    }
+    if (lower == "license" || lower == "license.txt") return "LICENSE";
+    if (lower == "notice" || lower == "notice.txt") return "NOTICE";
+    return "";
+  }
+
   bool ImportZipForLang(AsrLang lang, const std::string &zip_utf8, std::string *msg) {
+    if (IsConfigLocked()) {
+      if (msg) *msg = "Stop recording or wait for transcription to finish before modifying models.";
+      return false;
+    }
     std::string dst = ModelDir(lang);
     MkdirRecursiveUtf8(dst);
     char err_buf[512];
@@ -898,6 +1323,10 @@ class OpenAsrWinApp {
   }
 
   bool ImportFolderForLang(AsrLang lang, const std::string &folder_utf8, std::string *msg) {
+    if (IsConfigLocked()) {
+      if (msg) *msg = "Stop recording or wait for transcription to finish before modifying models.";
+      return false;
+    }
     std::wstring pattern = Utf8ToWide(folder_utf8) + L"\\*";
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
@@ -910,44 +1339,129 @@ class OpenAsrWinApp {
     do {
       if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
       std::string name = WideToUtf8(fd.cFileName);
-      std::string lower = name;
-      std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-      std::string target;
-      if (lower.find("encoder") == 0 && lower.size() >= 4 &&
-          lower.rfind(".mnn") == lower.size() - 4) {
-        target = "encoder.mnn";
-      } else if (lower.find("decoder") == 0 && lower.size() >= 4 &&
-                 lower.rfind(".mnn") == lower.size() - 4) {
-        target = "decoder.mnn";
-      } else if (lower.find("joiner") == 0 && lower.size() >= 4 &&
-                 lower.rfind(".mnn") == lower.size() - 4) {
-        target = "joiner.mnn";
-      } else if (lower.find("tokens") == 0 && lower.size() >= 4 &&
-                 lower.rfind(".txt") == lower.size() - 4) {
-        target = "tokens.txt";
-      } else if (lower == "license" || lower == "license.txt") {
-        target = "LICENSE";
-      } else if (lower == "notice" || lower == "notice.txt") {
-        target = "NOTICE";
-      }
+      std::string target = CanonicalModelFilename(name);
       if (!target.empty()) {
         CopyFileUtf8(folder_utf8 + "\\" + name, dst + "\\" + target);
       }
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
 
-    EnsureCompanionLegalFiles(lang);
     ModelStatus st = QueryModelStatus(lang);
     if (!st.installed) {
       if (msg) *msg = "Selected folder is missing encoder.mnn, decoder.mnn, joiner.mnn, or tokens.txt.";
       return false;
     }
+    EnsureCompanionLegalFiles(lang);
     if (loaded_lang_ == lang) TeardownEngine();
     if (msg) *msg = "Imported model files into " + dst;
     return true;
   }
 
+  void ScanSingleDropSubdir(AsrLang lang) {
+    std::string dir = ModelDir(lang);
+    MkdirRecursiveUtf8(dir);
+    std::wstring pattern = Utf8ToWide(dir) + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    std::vector<std::string> zips;
+    do {
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+      std::string name = WideToUtf8(fd.cFileName);
+      std::string lower = ToLowerAscii(name);
+      if (lower.size() > 4 && lower.rfind(".zip") == lower.size() - 4 && lower[0] != '.') {
+        zips.push_back(dir + "\\" + name);
+        continue;
+      }
+      std::string canon = CanonicalModelFilename(name);
+      if (!canon.empty() && canon != name) {
+        CopyFileUtf8(dir + "\\" + name, dir + "\\" + canon);
+      }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    for (const auto &zp : zips) {
+      char err_buf[256];
+      vn_extract_zip_utf8(zp.c_str(), dir.c_str(), err_buf, sizeof(err_buf));
+    }
+    if (QueryModelStatus(lang).installed) {
+      EnsureCompanionLegalFiles(lang);
+    }
+  }
+
+  void ScanLocalDropFolders(std::string *out_msg) {
+    if (IsConfigLocked()) {
+      if (out_msg) *out_msg = "Cannot scan/reload models while inference is active.";
+      return;
+    }
+    MkdirRecursiveUtf8(model_root_);
+    std::wstring root_pat = Utf8ToWide(model_root_) + L"\\*.zip";
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(root_pat.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+      do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::string name = WideToUtf8(fd.cFileName);
+        std::string lower = ToLowerAscii(name);
+        if (lower.empty() || lower[0] == '.') continue;
+        std::string full = model_root_ + "\\" + name;
+        char err_buf[256];
+        if (lower.find("zh") != std::string::npos) {
+          vn_extract_zip_utf8(full.c_str(), ModelDir(AsrLang::kZh).c_str(), err_buf, sizeof(err_buf));
+        } else if (lower.find("en") != std::string::npos) {
+          vn_extract_zip_utf8(full.c_str(), ModelDir(AsrLang::kEn).c_str(), err_buf, sizeof(err_buf));
+        }
+      } while (FindNextFileW(hFind, &fd));
+      FindClose(hFind);
+    }
+
+    ScanSingleDropSubdir(AsrLang::kZh);
+    ScanSingleDropSubdir(AsrLang::kEn);
+
+    ModelStatus z = QueryModelStatus(AsrLang::kZh);
+    ModelStatus e = QueryModelStatus(AsrLang::kEn);
+    if (out_msg) {
+      std::ostringstream oss;
+      oss << "Scanned " << model_root_ << " \xC2\xB7 ZH: "
+          << (z.installed ? "Ready" : "Missing")
+          << " \xC2\xB7 EN: " << (e.installed ? "Ready" : "Missing");
+      *out_msg = oss.str();
+    }
+    if (QueryModelStatus(selected_lang_).installed) {
+      PreloadActiveModelAsync();
+    }
+  }
+
+  bool ClearInstalledModels(std::string *out_msg) {
+    if (IsConfigLocked()) {
+      if (out_msg) *out_msg = "Stop recording or wait for transcription to complete before clearing models.";
+      return false;
+    }
+    TeardownEngine();
+    const AsrLang langs[2] = {AsrLang::kZh, AsrLang::kEn};
+    const char *files[6] = {"encoder.mnn", "decoder.mnn", "joiner.mnn", "tokens.txt", "LICENSE", "NOTICE"};
+    for (AsrLang l : langs) {
+      std::string dir = ModelDir(l);
+      for (const char *f : files) {
+        DeleteFileW(Utf8ToWide(dir + "\\" + f).c_str());
+      }
+    }
+    current_transcript_.clear();
+    ResetRunTelemetryForConfigChange();
+    telemetry_.cold_load_ms = 0.0;
+    footer_status_ = "Cleared local ASR model weights.";
+    if (out_msg) {
+      *out_msg = "Cleared installed ASR weights from " + model_root_ + "\\{zh,en}.";
+    }
+    if (hwnd_main_) InvalidateRect(hwnd_main_, nullptr, FALSE);
+    return true;
+  }
+
   bool DownloadWithHfToken(AsrLang lang, const std::string &raw_token, std::string *msg) {
+    if (IsConfigLocked()) {
+      if (msg) *msg = "Stop recording or wait for transcription to finish before downloading models.";
+      return false;
+    }
     std::string tok = TrimString(raw_token);
     if (tok.empty()) {
       wchar_t env_tok[512] = {0};
@@ -1012,13 +1526,40 @@ class OpenAsrWinApp {
       return true;
     }
 
+    const bool was_unloaded = (recognizer_ == nullptr);
     TeardownEngineLocked();
+    if (was_unloaded && ui_shell_mb_.load() <= 0.0) {
+      CalibrateMemoryMetricAndBaseline();
+    }
 
     std::string enc = st.dir_utf8 + "\\encoder.mnn";
     std::string dec = st.dir_utf8 + "\\decoder.mnn";
     std::string joi = st.dir_utf8 + "\\joiner.mnn";
     std::string tok = st.dir_utf8 + "\\tokens.txt";
     vad_path_ = FindResource("silero_vad.mnn");
+
+    // Pre-size MNN 3.6.2 singleton ThreadPool to >= 4 threads once per process
+    // AFTER ui_shell_mb_ is locked in, so interactive 2T -> 4T switching scales cleanly.
+    if (!mnn_pool_warmed_ && !vad_path_.empty()) {
+      SherpaMnnVadModelConfig warm_vcfg;
+      memset(&warm_vcfg, 0, sizeof(warm_vcfg));
+      warm_vcfg.silero_vad.model = vad_path_.c_str();
+      warm_vcfg.silero_vad.threshold = 0.5f;
+      warm_vcfg.silero_vad.min_silence_duration = 0.25f;
+      warm_vcfg.silero_vad.min_speech_duration = 0.15f;
+      warm_vcfg.silero_vad.window_size = 512;
+      warm_vcfg.silero_vad.max_speech_duration = 20.0f;
+      warm_vcfg.sample_rate = 16000;
+      warm_vcfg.num_threads = std::max(threads, 4);
+      warm_vcfg.provider = "cpu";
+      warm_vcfg.debug = 0;
+      const SherpaMnnVoiceActivityDetector *warm_vad =
+          SherpaMnnCreateVoiceActivityDetector(&warm_vcfg, 1.0f);
+      if (warm_vad) {
+        SherpaMnnDestroyVoiceActivityDetector(warm_vad);
+      }
+      mnn_pool_warmed_ = true;
+    }
 
     float penalty = vn_infer_blank_penalty_utf8(tok.c_str());
     if (penalty <= 0.0f && lang == AsrLang::kZh) penalty = 0.6f;
@@ -1059,6 +1600,7 @@ class OpenAsrWinApp {
     loaded_lang_ = lang;
     loaded_threads_ = threads;
     loaded_dir_ = st.dir_utf8;
+    engine_loaded_.store(true);
     return true;
   }
 
@@ -1088,6 +1630,16 @@ class OpenAsrWinApp {
     return txt;
   }
 
+  static std::string JoinUtterances(const std::vector<std::string> &parts, AsrLang lang) {
+    const char *sep = (lang == AsrLang::kZh) ? "" : " ";
+    std::ostringstream oss;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) oss << sep;
+      oss << parts[i];
+    }
+    return oss.str();
+  }
+
   void TeardownEngine() {
     std::lock_guard<std::mutex> lk(engine_mu_);
     TeardownEngineLocked();
@@ -1102,6 +1654,7 @@ class OpenAsrWinApp {
       SherpaMnnDestroyOnlineRecognizer(recognizer_);
       recognizer_ = nullptr;
     }
+    engine_loaded_.store(false);
     loaded_dir_.clear();
     loaded_threads_ = 0;
   }
@@ -1121,10 +1674,11 @@ class OpenAsrWinApp {
     std::lock_guard<std::mutex> lk(engine_mu_);
     const double audio_sec = static_cast<double>(samples.size()) / 16000.0;
     const double audio_ms = audio_sec * 1000.0;
-    const std::vector<float> tail_zeros(24000, 0.0f);
+    const std::vector<float> endpoint_tail_zeros(9600, 0.0f);
+    const std::vector<float> final_tail_zeros(24000, 0.0f);
 
-    const double wall_t0 = MonotonicMs();
-    const double cpu_t0 = ReadWinProcessCpuTimeMs();
+    WinMemBreakdown init_mem = CurrentMemoryBreakdown();
+    InferencePerfTracker perf(init_mem.asr_mb);
 
     if (mode == AsrMode::kStreaming) {
       if (stream_vad_) SherpaMnnVoiceActivityDetectorReset(stream_vad_);
@@ -1134,15 +1688,18 @@ class OpenAsrWinApp {
       double compute_ms = 0.0;
       double ttft_ms = -1.0;
       int vad_segs = 0;
+      bool has_speech_since_reset = false;
 
       const size_t chunk = 960;
       for (size_t pos = 0; pos < samples.size(); pos += chunk) {
         size_t n = std::min(chunk, samples.size() - pos);
         double c0 = MonotonicMs();
+        bool vad_det = false;
         bool vad_ep = false;
         if (stream_vad_) {
           SherpaMnnVoiceActivityDetectorAcceptWaveform(
               stream_vad_, samples.data() + pos, static_cast<int32_t>(n));
+          vad_det = SherpaMnnVoiceActivityDetectorDetected(stream_vad_) != 0;
           while (SherpaMnnVoiceActivityDetectorEmpty(stream_vad_) == 0) {
             const SherpaMnnSpeechSegment *seg = SherpaMnnVoiceActivityDetectorFront(stream_vad_);
             if (seg) SherpaMnnDestroySpeechSegment(seg);
@@ -1151,21 +1708,49 @@ class OpenAsrWinApp {
             ++vad_segs;
           }
         }
+        if (vad_det || vad_ep) has_speech_since_reset = true;
+
         SherpaMnnOnlineStreamAcceptWaveform(
             stream, 16000, samples.data() + pos, static_cast<int32_t>(n));
         while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
           SherpaMnnDecodeOnlineStream(recognizer_, stream);
         }
         std::string cur = ReadStreamText(recognizer_, stream);
-        compute_ms += (MonotonicMs() - c0);
-        if (!cur.empty() && ttft_ms < 0.0) ttft_ms = compute_ms;
-        partial = cur;
-        bool rec_ep = SherpaMnnOnlineStreamIsEndpoint(recognizer_, stream) != 0;
-        if ((rec_ep || vad_ep) && !partial.empty()) {
-          finalized.push_back(partial);
-          partial.clear();
-          SherpaMnnOnlineStreamReset(recognizer_, stream);
+        if (!cur.empty() && ttft_ms < 0.0) {
+          ttft_ms = compute_ms + (MonotonicMs() - c0);
         }
+        partial = cur;
+
+        bool rec_ep = SherpaMnnOnlineStreamIsEndpoint(recognizer_, stream) != 0;
+        if (vad_ep && (!partial.empty() ||
+                       SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0 ||
+                       has_speech_since_reset)) {
+          SherpaMnnOnlineStreamAcceptWaveform(
+              stream, 16000, endpoint_tail_zeros.data(),
+              static_cast<int32_t>(endpoint_tail_zeros.size()));
+          while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
+            SherpaMnnDecodeOnlineStream(recognizer_, stream);
+          }
+          cur = ReadStreamText(recognizer_, stream);
+          if (!cur.empty() && ttft_ms < 0.0) {
+            ttft_ms = compute_ms + (MonotonicMs() - c0);
+          }
+          partial = cur;
+        }
+
+        compute_ms += (MonotonicMs() - c0);
+        if (rec_ep || vad_ep) {
+          if (!partial.empty()) {
+            finalized.push_back(partial);
+            partial.clear();
+          }
+          if (!finalized.empty() || vad_ep) {
+            SherpaMnnOnlineStreamReset(recognizer_, stream);
+            has_speech_since_reset = false;
+          }
+        }
+
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
       }
 
       double f0 = MonotonicMs();
@@ -1179,10 +1764,11 @@ class OpenAsrWinApp {
         }
       }
       SherpaMnnOnlineStreamAcceptWaveform(
-          stream, 16000, tail_zeros.data(), static_cast<int32_t>(tail_zeros.size()));
+          stream, 16000, final_tail_zeros.data(), static_cast<int32_t>(final_tail_zeros.size()));
       SherpaMnnOnlineStreamInputFinished(stream);
       while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
         SherpaMnnDecodeOnlineStream(recognizer_, stream);
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
       }
       std::string tail_txt = ReadStreamText(recognizer_, stream);
       compute_ms += (MonotonicMs() - f0);
@@ -1192,27 +1778,38 @@ class OpenAsrWinApp {
       }
       SherpaMnnDestroyOnlineStream(stream);
 
-      std::ostringstream joined;
-      for (size_t i = 0; i < finalized.size(); ++i) {
-        if (i > 0) joined << " ";
-        joined << finalized[i];
-      }
-      *out_text = joined.str();
+      *out_text = JoinUtterances(finalized, lang);
 
-      const double wall_elapsed = std::max(1.0, MonotonicMs() - wall_t0);
-      const double cpu_delta = std::max(0.0, ReadWinProcessCpuTimeMs() - cpu_t0);
+      WinMemBreakdown end_mem = CurrentMemoryBreakdown();
+      PerfFinalizeResult stats = perf.Finalize(end_mem.asr_mb);
+      double sys_used_gb = 0.0, sys_total_gb = 0.0;
+      ReadWinSystemMemoryGb(&sys_used_gb, &sys_total_gb);
 
       out_tel->cold_load_ms = last_cold_load_ms_;
       out_tel->first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
       out_tel->decode_ms = compute_ms;
       out_tel->audio_sec = audio_sec;
       out_tel->rtf = (audio_ms > 0.0) ? (compute_ms / audio_ms) : 0.0;
-      out_tel->mem_ws_mb = ReadWinWorkingSetMb();
-      out_tel->cpu_percent = (cpu_delta / wall_elapsed) * 100.0;
+      out_tel->asr_mem_current_mb = end_mem.asr_mb;
+      out_tel->asr_mem_avg_mb = stats.mem_avg_mb;
+      out_tel->asr_mem_peak_mb = stats.mem_peak_mb;
+      out_tel->ui_shell_mb = end_mem.ui_shell_mb;
+      out_tel->mem_ws_mb = end_mem.ws_mb;
+      out_tel->asr_cpu_current_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_avg_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_peak_pct = stats.cpu_peak_pct;
+      out_tel->cpu_percent = stats.cpu_avg_pct;
+      out_tel->sys_cpu_other_pct =
+          stats.has_sys_other ? stats.sys_other_cpu_pct : latest_sys_cpu_other_pct_;
+      out_tel->sys_logical_cores = GetWinLogicalCores();
+      out_tel->sys_mem_used_gb = std::max(0.0, sys_used_gb - end_mem.asr_mb / 1024.0);
+      out_tel->sys_mem_total_gb = sys_total_gb;
       out_tel->vad_segments = std::max(vad_segs, out_text->empty() ? 0 : 1);
       out_tel->has_run = true;
+      out_tel->last_run_was_file = true;
       return true;
     } else {
+      const double wall_t0 = MonotonicMs();
       std::vector<std::vector<float>> segments;
       const SherpaMnnVoiceActivityDetector *vad = CreateSileroVad(vad_path_);
       if (vad) {
@@ -1232,6 +1829,7 @@ class OpenAsrWinApp {
             if (seg) SherpaMnnDestroySpeechSegment(seg);
             SherpaMnnVoiceActivityDetectorPop(vad);
           }
+          perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
         }
         SherpaMnnVoiceActivityDetectorFlush(vad);
         while (SherpaMnnVoiceActivityDetectorEmpty(vad) == 0) {
@@ -1243,6 +1841,7 @@ class OpenAsrWinApp {
           SherpaMnnVoiceActivityDetectorPop(vad);
         }
         SherpaMnnDestroyVoiceActivityDetector(vad);
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; }, 2000000ULL);
       }
 
       int vad_count = static_cast<int>(segments.size());
@@ -1255,10 +1854,12 @@ class OpenAsrWinApp {
         SherpaMnnOnlineStreamAcceptWaveform(
             stream, 16000, seg.data(), static_cast<int32_t>(seg.size()));
         SherpaMnnOnlineStreamAcceptWaveform(
-            stream, 16000, tail_zeros.data(), static_cast<int32_t>(tail_zeros.size()));
+            stream, 16000, final_tail_zeros.data(), static_cast<int32_t>(final_tail_zeros.size()));
+        perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; }, 2000000ULL);
         SherpaMnnOnlineStreamInputFinished(stream);
         while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
           SherpaMnnDecodeOnlineStream(recognizer_, stream);
+          perf.SampleIfDue([this]() { return CurrentMemoryBreakdown().asr_mb; });
         }
         std::string txt = ReadStreamText(recognizer_, stream);
         if (!txt.empty()) pieces.push_back(txt);
@@ -1266,24 +1867,35 @@ class OpenAsrWinApp {
       }
 
       const double compute_ms = MonotonicMs() - wall_t0;
-      const double cpu_delta = std::max(0.0, ReadWinProcessCpuTimeMs() - cpu_t0);
+      *out_text = JoinUtterances(pieces, lang);
 
-      std::ostringstream joined;
-      for (size_t i = 0; i < pieces.size(); ++i) {
-        if (i > 0) joined << " ";
-        joined << pieces[i];
-      }
-      *out_text = joined.str();
+      WinMemBreakdown end_mem = CurrentMemoryBreakdown();
+      PerfFinalizeResult stats = perf.Finalize(end_mem.asr_mb);
+      double sys_used_gb = 0.0, sys_total_gb = 0.0;
+      ReadWinSystemMemoryGb(&sys_used_gb, &sys_total_gb);
 
       out_tel->cold_load_ms = last_cold_load_ms_;
       out_tel->first_token_ms = compute_ms;
       out_tel->decode_ms = compute_ms;
       out_tel->audio_sec = audio_sec;
       out_tel->rtf = (audio_ms > 0.0) ? (compute_ms / audio_ms) : 0.0;
-      out_tel->mem_ws_mb = ReadWinWorkingSetMb();
-      out_tel->cpu_percent = (cpu_delta / std::max(1.0, compute_ms)) * 100.0;
+      out_tel->asr_mem_current_mb = end_mem.asr_mb;
+      out_tel->asr_mem_avg_mb = stats.mem_avg_mb;
+      out_tel->asr_mem_peak_mb = stats.mem_peak_mb;
+      out_tel->ui_shell_mb = end_mem.ui_shell_mb;
+      out_tel->mem_ws_mb = end_mem.ws_mb;
+      out_tel->asr_cpu_current_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_avg_pct = stats.cpu_avg_pct;
+      out_tel->asr_cpu_peak_pct = stats.cpu_peak_pct;
+      out_tel->cpu_percent = stats.cpu_avg_pct;
+      out_tel->sys_cpu_other_pct =
+          stats.has_sys_other ? stats.sys_other_cpu_pct : latest_sys_cpu_other_pct_;
+      out_tel->sys_logical_cores = GetWinLogicalCores();
+      out_tel->sys_mem_used_gb = std::max(0.0, sys_used_gb - end_mem.asr_mb / 1024.0);
+      out_tel->sys_mem_total_gb = sys_total_gb;
       out_tel->vad_segments = std::max(vad_count, out_text->empty() ? 0 : 1);
       out_tel->has_run = true;
+      out_tel->last_run_was_file = true;
       return true;
     }
   }
@@ -1299,6 +1911,10 @@ class OpenAsrWinApp {
     }
     if (busy_.load()) return;
 
+    if (selected_mode_ != AsrMode::kStreaming) {
+      selected_mode_ = AsrMode::kStreaming;
+    }
+
     std::string err;
     if (!EnsureEngineLoaded(selected_lang_, num_threads_, &err)) {
       footer_status_ = err;
@@ -1306,6 +1922,7 @@ class OpenAsrWinApp {
       ShowManageModelsWindow(false);
       return;
     }
+    telemetry_.cold_load_ms = last_cold_load_ms_;
 
     WAVEFORMATEX wfx;
     memset(&wfx, 0, sizeof(wfx));
@@ -1337,7 +1954,8 @@ class OpenAsrWinApp {
     footer_status_ = "Listening on 16 kHz mono microphone (60 ms chunks)...";
     InvalidateRect(hwnd_main_, nullptr, FALSE);
 
-    mic_thread_ = std::thread([this]() {
+    AsrLang active_lang = selected_lang_;
+    mic_thread_ = std::thread([this, active_lang]() {
       constexpr int kNumBufs = 4;
       constexpr int kChunkSamples = 960;
       std::vector<std::vector<int16_t>> bufs(kNumBufs, std::vector<int16_t>(kChunkSamples, 0));
@@ -1355,17 +1973,38 @@ class OpenAsrWinApp {
       const SherpaMnnOnlineStream *stream = nullptr;
       {
         std::lock_guard<std::mutex> lk(engine_mu_);
-        if (stream_vad_) SherpaMnnVoiceActivityDetectorReset(stream_vad_);
-        stream = SherpaMnnCreateOnlineStream(recognizer_);
+        if (recognizer_) {
+          if (stream_vad_) SherpaMnnVoiceActivityDetectorReset(stream_vad_);
+          stream = SherpaMnnCreateOnlineStream(recognizer_);
+        }
       }
 
+      const double n_cores = static_cast<double>(std::max(1, GetWinLogicalCores()));
+      const std::vector<float> endpoint_tail_zeros(9600, 0.0f);
+      const std::vector<float> final_tail_zeros(24000, 0.0f);
       std::vector<float> fchunk(kChunkSamples);
       std::vector<std::string> finalized;
       std::string partial;
+      std::string last_emitted_txt;
       double compute_ms = 0.0;
       double ttft_ms = -1.0;
       int64_t total_samples = 0;
       int vad_segs = 0;
+      int chunk_counter = 0;
+      bool has_speech_since_reset = false;
+
+      uint64_t start_wall_ns = MonotonicNs();
+      uint64_t start_proc_ns = ProcessCpuTimeNs();
+      uint64_t prev_wall_ns = start_wall_ns;
+      uint64_t prev_proc_ns = start_proc_ns;
+      double cpu_cur_pct = 0.0;
+      double cpu_avg_pct = 0.0;
+      double cpu_peak_pct = 0.0;
+
+      WinMemBreakdown m0 = CurrentMemoryBreakdown();
+      double mem_sum_mb = m0.asr_mb;
+      int mem_count = 1;
+      double mem_peak_mb = m0.asr_mb;
 
       while (mic_running_.load()) {
         WaitForSingleObject(mic_event_, 80);
@@ -1378,13 +2017,18 @@ class OpenAsrWinApp {
               fchunk[k] = static_cast<float>(src[k]) / 32768.0f;
             }
             double w0 = MonotonicMs();
-            double c0 = ReadWinProcessCpuTimeMs();
             {
               std::lock_guard<std::mutex> lk(engine_mu_);
+              if (!recognizer_ || !stream) {
+                mic_running_.store(false);
+                break;
+              }
+              bool vad_det = false;
               bool vad_ep = false;
               if (stream_vad_) {
                 SherpaMnnVoiceActivityDetectorAcceptWaveform(
                     stream_vad_, fchunk.data(), static_cast<int32_t>(nsamp));
+                vad_det = SherpaMnnVoiceActivityDetectorDetected(stream_vad_) != 0;
                 while (SherpaMnnVoiceActivityDetectorEmpty(stream_vad_) == 0) {
                   const SherpaMnnSpeechSegment *seg =
                       SherpaMnnVoiceActivityDetectorFront(stream_vad_);
@@ -1394,54 +2038,117 @@ class OpenAsrWinApp {
                   ++vad_segs;
                 }
               }
+              if (vad_det || vad_ep) has_speech_since_reset = true;
+
               SherpaMnnOnlineStreamAcceptWaveform(
                   stream, 16000, fchunk.data(), static_cast<int32_t>(nsamp));
               while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
                 SherpaMnnDecodeOnlineStream(recognizer_, stream);
               }
               partial = ReadStreamText(recognizer_, stream);
+              if (!partial.empty() && ttft_ms < 0.0) {
+                ttft_ms = compute_ms + (MonotonicMs() - w0);
+              }
+
               bool rec_ep = SherpaMnnOnlineStreamIsEndpoint(recognizer_, stream) != 0;
-              if ((rec_ep || vad_ep) && !partial.empty()) {
-                finalized.push_back(partial);
-                partial.clear();
-                SherpaMnnOnlineStreamReset(recognizer_, stream);
+              if (vad_ep && (!partial.empty() ||
+                             SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0 ||
+                             has_speech_since_reset)) {
+                SherpaMnnOnlineStreamAcceptWaveform(
+                    stream, 16000, endpoint_tail_zeros.data(),
+                    static_cast<int32_t>(endpoint_tail_zeros.size()));
+                while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
+                  SherpaMnnDecodeOnlineStream(recognizer_, stream);
+                }
+                partial = ReadStreamText(recognizer_, stream);
+                if (!partial.empty() && ttft_ms < 0.0) {
+                  ttft_ms = compute_ms + (MonotonicMs() - w0);
+                }
+              }
+
+              if (rec_ep || vad_ep) {
+                if (!partial.empty()) {
+                  finalized.push_back(partial);
+                  partial.clear();
+                }
+                if (!finalized.empty() || vad_ep) {
+                  SherpaMnnOnlineStreamReset(recognizer_, stream);
+                  has_speech_since_reset = false;
+                }
               }
             }
             double chunk_ms = MonotonicMs() - w0;
-            double cpu_delta = std::max(0.0, ReadWinProcessCpuTimeMs() - c0);
             compute_ms += chunk_ms;
             total_samples += static_cast<int64_t>(nsamp);
-            if ((!partial.empty() || !finalized.empty()) && ttft_ms < 0.0) {
-              ttft_ms = compute_ms;
-            }
+            ++chunk_counter;
 
-            std::ostringstream joined;
-            for (size_t s = 0; s < finalized.size(); ++s) {
-              if (s > 0) joined << " ";
-              joined << finalized[s];
-            }
-            if (!partial.empty()) {
-              if (!finalized.empty()) joined << " ";
-              joined << partial;
-            }
+            std::vector<std::string> all_parts = finalized;
+            if (!partial.empty()) all_parts.push_back(partial);
+            std::string cur_txt = JoinUtterances(all_parts, active_lang);
+            bool txt_changed = (cur_txt != last_emitted_txt);
 
-            TelemetrySnapshot snap;
-            snap.cold_load_ms = last_cold_load_ms_;
-            snap.first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
-            snap.decode_ms = compute_ms;
-            snap.audio_sec = static_cast<double>(total_samples) / 16000.0;
-            snap.rtf = (snap.audio_sec > 0.0) ? (compute_ms / (snap.audio_sec * 1000.0)) : 0.0;
-            snap.mem_ws_mb = ReadWinWorkingSetMb();
-            snap.cpu_percent = (cpu_delta / std::max(1.0, chunk_ms)) * 100.0;
-            snap.vad_segments = std::max(vad_segs, joined.str().empty() ? 0 : 1);
-            snap.has_run = true;
+            if (chunk_counter % 4 == 0 || txt_changed) {
+              last_emitted_txt = cur_txt;
+              uint64_t now_w = MonotonicNs();
+              uint64_t now_p = ProcessCpuTimeNs();
+              if (now_w > prev_wall_ns && (now_w - prev_wall_ns) >= 40000000ULL) {
+                double dt_w = static_cast<double>(now_w - prev_wall_ns);
+                double dt_p = static_cast<double>(now_p >= prev_proc_ns ? (now_p - prev_proc_ns) : 0ULL);
+                cpu_cur_pct = std::min(100.0, std::max(0.0, (dt_p / (dt_w * n_cores)) * 100.0));
+                if (cpu_cur_pct > cpu_peak_pct) cpu_peak_pct = cpu_cur_pct;
+                prev_wall_ns = now_w;
+                prev_proc_ns = now_p;
+              }
+              if (now_w > start_wall_ns) {
+                double tot_w = static_cast<double>(now_w - start_wall_ns);
+                double tot_p = static_cast<double>(now_p >= start_proc_ns ? (now_p - start_proc_ns) : 0ULL);
+                cpu_avg_pct = std::min(100.0, std::max(0.0, (tot_p / (tot_w * n_cores)) * 100.0));
+                if (cpu_avg_pct > cpu_peak_pct) cpu_peak_pct = cpu_avg_pct;
+              }
 
-            std::string cur_txt = joined.str();
-            PostUiTask([this, cur_txt, snap]() {
-              current_transcript_ = cur_txt;
-              telemetry_ = snap;
-              InvalidateRect(hwnd_main_, nullptr, FALSE);
-            });
+              WinMemBreakdown mem = CurrentMemoryBreakdown();
+              mem_sum_mb += mem.asr_mb;
+              ++mem_count;
+              if (mem.asr_mb > mem_peak_mb) mem_peak_mb = mem.asr_mb;
+              double avg_mem = mem_sum_mb / static_cast<double>(std::max(1, mem_count));
+              double peak_mem = std::max(mem_peak_mb, avg_mem);
+
+              double sys_used_gb = 0.0, sys_total_gb = 0.0;
+              ReadWinSystemMemoryGb(&sys_used_gb, &sys_total_gb);
+
+              TelemetrySnapshot snap;
+              snap.cold_load_ms = last_cold_load_ms_;
+              snap.first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
+              snap.decode_ms = compute_ms;
+              snap.audio_sec = static_cast<double>(total_samples) / 16000.0;
+              snap.rtf = (snap.audio_sec > 0.0) ? (compute_ms / (snap.audio_sec * 1000.0)) : 0.0;
+              snap.asr_mem_current_mb = mem.asr_mb;
+              snap.asr_mem_avg_mb = avg_mem;
+              snap.asr_mem_peak_mb = peak_mem;
+              snap.ui_shell_mb = mem.ui_shell_mb;
+              snap.mem_ws_mb = mem.ws_mb;
+              snap.asr_cpu_current_pct = cpu_cur_pct;
+              snap.asr_cpu_avg_pct = cpu_avg_pct;
+              snap.asr_cpu_peak_pct = cpu_peak_pct;
+              snap.cpu_percent = cpu_avg_pct;
+              snap.sys_logical_cores = static_cast<int>(n_cores);
+              snap.sys_mem_used_gb = std::max(0.0, sys_used_gb - mem.asr_mb / 1024.0);
+              snap.sys_mem_total_gb = sys_total_gb;
+              snap.vad_segments = std::max(vad_segs, cur_txt.empty() ? 0 : 1);
+              snap.has_run = total_samples > 0;
+              snap.last_run_was_file = false;
+
+              PostUiTask([this, cur_txt, snap]() {
+                if (shutting_down_.load() || !mic_running_.load()) return;
+                current_transcript_ = cur_txt;
+                ApplyIncomingTelemetry(snap);
+                char foot[160];
+                snprintf(foot, sizeof(foot),
+                         "Listening on Live Microphone (%.1f s captured) ...", snap.audio_sec);
+                footer_status_ = foot;
+                if (hwnd_main_) InvalidateRect(hwnd_main_, nullptr, FALSE);
+              });
+            }
           }
 
           if (mic_running_.load()) {
@@ -1458,9 +2165,87 @@ class OpenAsrWinApp {
       waveInClose(hwave_in_);
       hwave_in_ = nullptr;
 
+      std::string final_txt;
+      TelemetrySnapshot final_snap;
+      bool have_final = false;
       {
         std::lock_guard<std::mutex> lk(engine_mu_);
-        if (stream && recognizer_) SherpaMnnDestroyOnlineStream(stream);
+        if (stream && recognizer_) {
+          double f0 = MonotonicMs();
+          if (stream_vad_) {
+            SherpaMnnVoiceActivityDetectorFlush(stream_vad_);
+            while (SherpaMnnVoiceActivityDetectorEmpty(stream_vad_) == 0) {
+              const SherpaMnnSpeechSegment *seg = SherpaMnnVoiceActivityDetectorFront(stream_vad_);
+              if (seg) SherpaMnnDestroySpeechSegment(seg);
+              SherpaMnnVoiceActivityDetectorPop(stream_vad_);
+              ++vad_segs;
+            }
+          }
+          SherpaMnnOnlineStreamAcceptWaveform(
+              stream, 16000, final_tail_zeros.data(),
+              static_cast<int32_t>(final_tail_zeros.size()));
+          SherpaMnnOnlineStreamInputFinished(stream);
+          while (SherpaMnnIsOnlineStreamReady(recognizer_, stream) != 0) {
+            SherpaMnnDecodeOnlineStream(recognizer_, stream);
+          }
+          std::string tail = ReadStreamText(recognizer_, stream);
+          compute_ms += (MonotonicMs() - f0);
+          if (!tail.empty()) {
+            if (ttft_ms < 0.0) ttft_ms = compute_ms;
+            finalized.push_back(tail);
+          }
+          SherpaMnnDestroyOnlineStream(stream);
+          stream = nullptr;
+
+          if (total_samples > 0) {
+            final_txt = JoinUtterances(finalized, active_lang);
+            WinMemBreakdown mem = CurrentMemoryBreakdown();
+            mem_sum_mb += mem.asr_mb;
+            ++mem_count;
+            if (mem.asr_mb > mem_peak_mb) mem_peak_mb = mem.asr_mb;
+            double avg_mem = mem_sum_mb / static_cast<double>(std::max(1, mem_count));
+            double peak_mem = std::max(mem_peak_mb, avg_mem);
+            double sys_used_gb = 0.0, sys_total_gb = 0.0;
+            ReadWinSystemMemoryGb(&sys_used_gb, &sys_total_gb);
+
+            final_snap.cold_load_ms = last_cold_load_ms_;
+            final_snap.first_token_ms = (ttft_ms >= 0.0) ? ttft_ms : compute_ms;
+            final_snap.decode_ms = compute_ms;
+            final_snap.audio_sec = static_cast<double>(total_samples) / 16000.0;
+            final_snap.rtf =
+                (final_snap.audio_sec > 0.0) ? (compute_ms / (final_snap.audio_sec * 1000.0)) : 0.0;
+            final_snap.asr_mem_current_mb = mem.asr_mb;
+            final_snap.asr_mem_avg_mb = avg_mem;
+            final_snap.asr_mem_peak_mb = peak_mem;
+            final_snap.ui_shell_mb = mem.ui_shell_mb;
+            final_snap.mem_ws_mb = mem.ws_mb;
+            final_snap.asr_cpu_current_pct = 0.0;
+            final_snap.asr_cpu_avg_pct = cpu_avg_pct;
+            final_snap.asr_cpu_peak_pct = cpu_peak_pct;
+            final_snap.cpu_percent = cpu_avg_pct;
+            final_snap.sys_logical_cores = static_cast<int>(n_cores);
+            final_snap.sys_mem_used_gb = std::max(0.0, sys_used_gb - mem.asr_mb / 1024.0);
+            final_snap.sys_mem_total_gb = sys_total_gb;
+            final_snap.vad_segments = std::max(vad_segs, final_txt.empty() ? 0 : 1);
+            final_snap.has_run = true;
+            final_snap.last_run_was_file = false;
+            have_final = true;
+          }
+        }
+      }
+
+      if (have_final && !shutting_down_.load()) {
+        PostUiTask([this, final_txt, final_snap]() {
+          if (shutting_down_.load()) return;
+          current_transcript_ = final_txt;
+          ApplyIncomingTelemetry(final_snap);
+          char foot[180];
+          snprintf(foot, sizeof(foot),
+                   "Microphone stopped (%.2f s audio, RTF %.4f).",
+                   final_snap.audio_sec, final_snap.rtf);
+          footer_status_ = foot;
+          if (hwnd_main_) InvalidateRect(hwnd_main_, nullptr, FALSE);
+        });
       }
     });
   }
@@ -1473,12 +2258,15 @@ class OpenAsrWinApp {
       CloseHandle(mic_event_);
       mic_event_ = nullptr;
     }
+    telemetry_.asr_cpu_current_pct = 0.0;
     footer_status_ = "Live microphone stopped.";
-    if (hwnd_main_) InvalidateRect(hwnd_main_, nullptr, FALSE);
+    if (hwnd_main_ && !shutting_down_.load()) {
+      InvalidateRect(hwnd_main_, nullptr, FALSE);
+    }
   }
 
   void PostUiTask(std::function<void()> fn) {
-    if (!hwnd_main_) return;
+    if (!hwnd_main_ || shutting_down_.load()) return;
     auto *heap_fn = new std::function<void()>(std::move(fn));
     PostMessageW(hwnd_main_, WM_VN_UI_TASK, 0, reinterpret_cast<LPARAM>(heap_fn));
   }
@@ -1488,7 +2276,7 @@ class OpenAsrWinApp {
    * ======================================================================= */
 
   void RunBundledSampleAsync() {
-    if (busy_.load() || mic_running_.load()) return;
+    if (IsConfigLocked()) return;
     std::string wav = FindResource(selected_lang_ == AsrLang::kZh ? "sample_zh_16k.wav"
                                                                   : "sample_en_16k.wav");
     if (wav.empty()) {
@@ -1500,12 +2288,12 @@ class OpenAsrWinApp {
   }
 
   void PickAndRunWavFile() {
-    if (busy_.load() || mic_running_.load()) return;
+    if (IsConfigLocked()) return;
     wchar_t file_buf[2048] = {0};
     OPENFILENAMEW ofn;
     memset(&ofn, 0, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd_main_;
+    ofn.hwndOwner = ActiveOwnerHwnd();
     ofn.lpstrFilter = L"WAV Audio Files (*.wav)\0*.wav\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
     ofn.nMaxFile = 2047;
@@ -1516,6 +2304,7 @@ class OpenAsrWinApp {
   }
 
   void RunWavFileAsync(const std::string &wav_path) {
+    if (IsConfigLocked()) return;
     if (!QueryModelStatus(selected_lang_).installed) {
       footer_status_ = "Model weights not installed yet. Opening Manage Models...";
       InvalidateRect(hwnd_main_, nullptr, FALSE);
@@ -1528,6 +2317,8 @@ class OpenAsrWinApp {
     AsrMode mode = selected_mode_;
     int threads = num_threads_;
     std::string bname = BaseName(wav_path);
+    tx_source_tag_ =
+        std::string(mode == AsrMode::kStreaming ? "Stream \xC2\xB7 " : "Offline \xC2\xB7 ") + bname;
     footer_status_ = "Running local MNN inference on " + bname + " ...";
     InvalidateRect(hwnd_main_, nullptr, FALSE);
 
@@ -1536,6 +2327,7 @@ class OpenAsrWinApp {
       TelemetrySnapshot tel;
       bool ok = ExecuteWavInference(lang, mode, threads, wav_path, &txt, &tel, &err);
       PostUiTask([this, ok, mode, bname, txt, tel, err]() {
+        if (shutting_down_.load()) return;
         busy_.store(false);
         if (!ok) {
           footer_status_ = err;
@@ -1552,23 +2344,24 @@ class OpenAsrWinApp {
                              const std::string &txt,
                              const TelemetrySnapshot &tel) {
     current_transcript_ = txt;
-    telemetry_ = tel;
+    ApplyIncomingTelemetry(tel);
     tx_source_tag_ =
         std::string(mode == AsrMode::kStreaming ? "Stream \xC2\xB7 " : "Offline \xC2\xB7 ") + bname;
+    double disp_lat = (mode == AsrMode::kStreaming) ? telemetry_.first_token_ms : telemetry_.decode_ms;
     char foot[256];
     snprintf(foot, sizeof(foot),
              "%s complete \xC2\xB7 %s \xC2\xB7 RTF %.4f \xC2\xB7 %s %.1f ms",
              mode == AsrMode::kStreaming ? "Streaming" : "Offline",
-             bname.c_str(), tel.rtf,
+             bname.c_str(), telemetry_.rtf,
              mode == AsrMode::kStreaming ? "TTFT" : "Decode",
-             tel.first_token_ms);
+             disp_lat);
     footer_status_ = foot;
   }
 
   void CopyTranscriptToClipboard() {
     if (current_transcript_.empty()) return;
     std::wstring w = Utf8ToWide(current_transcript_);
-    if (!OpenClipboard(hwnd_main_)) return;
+    if (!OpenClipboard(ActiveOwnerHwnd())) return;
     EmptyClipboard();
     size_t bytes = (w.size() + 1) * sizeof(wchar_t);
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -1587,7 +2380,7 @@ class OpenAsrWinApp {
 
   std::string ReadClipboardTextUtf8() {
     std::string res;
-    if (!OpenClipboard(hwnd_main_)) return res;
+    if (!OpenClipboard(ActiveOwnerHwnd())) return res;
     HANDLE hData = GetClipboardData(CF_UNICODETEXT);
     if (hData) {
       const wchar_t *p = static_cast<const wchar_t *>(GlobalLock(hData));
@@ -1601,7 +2394,7 @@ class OpenAsrWinApp {
   }
 
   /* =======================================================================
-   * GDI+ Offscreen Renderers (Main 920x660 & Manage Models 700x620)
+   * GDI+ Offscreen Renderers (Main 920x660 & Manage Models 720x640)
    * ======================================================================= */
 
   std::unique_ptr<Gdiplus::Bitmap> RenderMainBitmap(int w, int h) {
@@ -1616,9 +2409,10 @@ class OpenAsrWinApp {
     const Gdiplus::Color c_card(255, 19, 29, 48);
     const Gdiplus::Color c_elev(255, 25, 38, 62);
     const Gdiplus::Color c_elev_hov(255, 34, 52, 84);
-    const Gdiplus::Color c_border(255, 38, 56, 86);
+    const Gdiplus::Color c_border(255, 43, 61, 94);
     const Gdiplus::Color c_text(255, 244, 247, 252);
-    const Gdiplus::Color c_sub(255, 155, 173, 201);
+    const Gdiplus::Color c_sub(255, 162, 178, 204);
+    const Gdiplus::Color c_dim_txt(130, 162, 178, 204);
     const Gdiplus::Color c_cyan(255, 9, 213, 238);
     const Gdiplus::Color c_blue(255, 59, 130, 246);
     const Gdiplus::Color c_green(255, 16, 185, 129);
@@ -1628,18 +2422,24 @@ class OpenAsrWinApp {
     g.Clear(c_bg);
     main_hits_.clear();
 
-    Gdiplus::Font f_title(ui_font_.get(), 18.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    const bool locked = IsConfigLocked();
+    const bool is_stream = (selected_mode_ == AsrMode::kStreaming);
+    const bool is_mic = mic_running_.load();
+
     Gdiplus::Font f_sub(ui_font_.get(), 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::Font f_btn(ui_font_.get(), 12.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::Font f_cap(ui_font_.get(), 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::Font f_tx(ui_font_.get(), 16.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::Font f_mono_lg(mono_font_.get(), 22.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_mono_sm(mono_font_.get(), 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font f_mono_lg(mono_font_.get(), 20.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font f_mono_sm(mono_font_.get(), 11.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::Font f_mono_b(mono_font_.get(), 11.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font f_badge(mono_font_.get(), 9.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
     Gdiplus::SolidBrush br_text(c_text);
     Gdiplus::SolidBrush br_sub(c_sub);
+    Gdiplus::SolidBrush br_dim(c_dim_txt);
     Gdiplus::SolidBrush br_cyan(c_cyan);
+    Gdiplus::SolidBrush br_amber(c_amber);
     Gdiplus::SolidBrush br_dark(Gdiplus::Color(255, 8, 16, 30));
 
     Gdiplus::StringFormat sf_center;
@@ -1651,6 +2451,7 @@ class OpenAsrWinApp {
     sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
     sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
 
     Gdiplus::StringFormat sf_right;
     sf_right.SetAlignment(Gdiplus::StringAlignmentFar);
@@ -1660,243 +2461,419 @@ class OpenAsrWinApp {
     // 1. Header Bar
     float hx = 20.0f;
     if (logo_bmp_ && logo_bmp_->GetHeight() > 0) {
-      float lh = 30.0f;
+      float lh = 28.0f;
       float lw = lh * static_cast<float>(logo_bmp_->GetWidth()) /
                  static_cast<float>(logo_bmp_->GetHeight());
-      g.DrawImage(logo_bmp_.get(), Gdiplus::RectF(hx, 20.0f, lw, lh));
-      hx += lw + 12.0f;
+      g.DrawImage(logo_bmp_.get(), Gdiplus::RectF(hx, 18.0f, lw, lh));
+      hx += lw + 10.0f;
     }
 
-    g.DrawString(L"VoxNexus OpenASR", -1, &f_title, Gdiplus::PointF(hx, 15.0f), &br_text);
+    Gdiplus::Font f_hdr_title(ui_font_.get(), 17.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    g.DrawString(L"VoxNexus OpenASR", -1, &f_hdr_title, Gdiplus::PointF(hx, 13.5f), &br_text);
+    Gdiplus::RectF title_meas;
+    g.MeasureString(L"VoxNexus OpenASR", -1, &f_hdr_title, Gdiplus::PointF(0.0f, 0.0f), &title_meas);
 
-    FillRoundRect(g, hx + 198.0f, 16.0f, 148.0f, 23.0f, 11.5f,
-                  Gdiplus::Color(255, 17, 36, 62), Gdiplus::Color(255, 30, 64, 102));
     std::wstring ver_w = Utf8ToWide(std::string("v") + kAppVersion + " \xC2\xB7 MNN " + kMnnVersion);
-    Gdiplus::RectF ver_rc(hx + 198.0f, 16.0f, 148.0f, 23.0f);
+    Gdiplus::RectF ver_meas;
+    g.MeasureString(ver_w.c_str(), -1, &f_mono_b, Gdiplus::PointF(0.0f, 0.0f), &ver_meas);
+    float ver_x = hx + title_meas.Width + 6.0f;
+    float ver_w_px = std::max(126.0f, ver_meas.Width + 16.0f);
+    Gdiplus::RectF ver_rc(ver_x, 14.5f, ver_w_px, 22.5f);
+    FillRoundRect(g, ver_rc.X, ver_rc.Y, ver_rc.Width, ver_rc.Height, 11.0f,
+                  Gdiplus::Color(255, 17, 36, 62), Gdiplus::Color(255, 30, 64, 102));
     g.DrawString(ver_w.c_str(), -1, &f_mono_b, ver_rc, &sf_center, &br_cyan);
 
     std::wstring sub_w = Utf8ToWide("100% On-Device Streaming & Offline ASR \xC2\xB7 Silero VAD");
-    g.DrawString(sub_w.c_str(), -1, &f_sub, Gdiplus::PointF(hx, 40.0f), &br_sub);
+    g.DrawString(sub_w.c_str(), -1, &f_sub, Gdiplus::PointF(hx, 38.0f), &br_sub);
 
     // Right Header Controls
-    Gdiplus::RectF rc_legal(w - 168.0f, 19.0f, 148.0f, 32.0f);
+    Gdiplus::RectF legal_meas;
+    g.MeasureString(L"Licenses & Privacy", -1, &f_btn, Gdiplus::PointF(0.0f, 0.0f), &legal_meas);
+    float legal_w = std::max(146.0f, legal_meas.Width + 20.0f);
+    Gdiplus::RectF rc_legal(w - 20.0f - legal_w, 17.0f, legal_w, 32.0f);
     FillRoundRect(g, rc_legal.X, rc_legal.Y, rc_legal.Width, rc_legal.Height, 8.0f,
                   hover_main_ == HIT_LICENSES ? c_elev_hov : c_elev, c_border);
-    g.DrawString(L"Licenses & Privacy", -1, &f_btn, rc_legal, &sf_center, &br_text);
+    g.DrawString(L"Licenses & Privacy", -1, &f_btn, rc_legal, &sf_center, &br_sub);
     main_hits_.push_back({HIT_LICENSES, rc_legal});
 
-    Gdiplus::RectF rc_models(rc_legal.X - 144.0f, 19.0f, 134.0f, 32.0f);
+    Gdiplus::RectF mod_meas;
+    g.MeasureString(L"Manage Models", -1, &f_btn, Gdiplus::PointF(0.0f, 0.0f), &mod_meas);
+    float mod_w = std::max(132.0f, mod_meas.Width + 20.0f);
+    Gdiplus::RectF rc_models(rc_legal.X - 8.0f - mod_w, 17.0f, mod_w, 32.0f);
     FillRoundRect(g, rc_models.X, rc_models.Y, rc_models.Width, rc_models.Height, 8.0f,
-                  hover_main_ == HIT_MANAGE_MODELS ? c_elev_hov : c_elev, c_border);
-    g.DrawString(L"Manage Models", -1, &f_btn, rc_models, &sf_center, &br_text);
-    main_hits_.push_back({HIT_MANAGE_MODELS, rc_models});
+                  locked ? Gdiplus::Color(150, 19, 29, 48)
+                         : (hover_main_ == HIT_MANAGE_MODELS ? c_elev_hov : c_elev),
+                  c_border);
+    g.DrawString(L"Manage Models", -1, &f_btn, rc_models, &sf_center, locked ? &br_dim : &br_text);
+    if (!locked) {
+      main_hits_.push_back({HIT_MANAGE_MODELS, rc_models});
+    }
 
     ModelStatus zh_st = QueryModelStatus(AsrLang::kZh);
     ModelStatus en_st = QueryModelStatus(AsrLang::kEn);
     ModelStatus active_st = (selected_lang_ == AsrLang::kZh) ? zh_st : en_st;
 
-    Gdiplus::RectF rc_badge(rc_models.X - 146.0f, 21.0f, 136.0f, 28.0f);
+    std::wstring btxt = active_st.installed
+        ? Utf8ToWide(selected_lang_ == AsrLang::kZh
+                         ? "\xE2\x97\x8F Ready \xC2\xB7 ZH 28M"
+                         : "\xE2\x97\x8F Ready \xC2\xB7 EN 24M")
+        : Utf8ToWide("\xE2\x97\x8F Not Installed");
+    Gdiplus::Font f_pill(ui_font_.get(), 11.8f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::RectF badge_meas;
+    g.MeasureString(btxt.c_str(), -1, &f_pill, Gdiplus::PointF(0.0f, 0.0f), &badge_meas);
+    float badge_w = std::max(134.0f, badge_meas.Width + 20.0f);
+    Gdiplus::RectF rc_badge(rc_models.X - 8.0f - badge_w, 19.0f, badge_w, 28.0f);
     if (active_st.installed) {
       FillRoundRect(g, rc_badge.X, rc_badge.Y, rc_badge.Width, rc_badge.Height, 14.0f,
                     Gdiplus::Color(255, 13, 46, 42), c_green);
       Gdiplus::SolidBrush br_g(Gdiplus::Color(255, 52, 211, 153));
-      std::wstring btxt = Utf8ToWide(selected_lang_ == AsrLang::kZh
-                                         ? "\xE2\x97\x8F Ready \xC2\xB7 ZH 28M"
-                                         : "\xE2\x97\x8F Ready \xC2\xB7 EN 24M");
-      g.DrawString(btxt.c_str(), -1, &f_btn, rc_badge, &sf_center, &br_g);
+      g.DrawString(btxt.c_str(), -1, &f_pill, rc_badge, &sf_center, &br_g);
     } else {
       FillRoundRect(g, rc_badge.X, rc_badge.Y, rc_badge.Width, rc_badge.Height, 14.0f,
                     Gdiplus::Color(255, 46, 34, 16), c_amber);
       Gdiplus::SolidBrush br_a(Gdiplus::Color(255, 251, 191, 36));
-      std::wstring btxt = Utf8ToWide("\xE2\x97\x8F Not Installed");
-      g.DrawString(btxt.c_str(), -1, &f_btn, rc_badge, &sf_center, &br_a);
+      g.DrawString(btxt.c_str(), -1, &f_pill, rc_badge, &sf_center, &br_a);
     }
 
-    // 2. Language, Mode & Threads Card
-    float cy = 68.0f;
-    FillRoundRect(g, 20.0f, cy, w - 40.0f, 96.0f, 11.0f, c_card, c_border);
+    // 2. Language, Mode & Threads Card (Option B Lock visual dimming)
+    float cy = 64.0f;
+    FillRoundRect(g, 20.0f, cy, w - 40.0f, 94.0f, 11.0f, c_card, c_border);
 
     float half_w = (w - 40.0f - 28.0f - 10.0f) * 0.5f;
-    Gdiplus::RectF rc_zh(34.0f, cy + 12.0f, half_w, 33.0f);
-    Gdiplus::RectF rc_en(34.0f + half_w + 10.0f, cy + 12.0f, half_w, 33.0f);
+    Gdiplus::RectF rc_zh(34.0f, cy + 11.0f, half_w, 33.0f);
+    Gdiplus::RectF rc_en(34.0f + half_w + 10.0f, cy + 11.0f, half_w, 33.0f);
 
+    BYTE ctrl_alpha = locked ? 120 : 255;
     if (selected_lang_ == AsrLang::kZh) {
       FillGradRoundRect(g, rc_zh.X, rc_zh.Y, rc_zh.Width, rc_zh.Height, 8.0f,
-                        Gdiplus::Color(255, 29, 37, 84), Gdiplus::Color(255, 45, 38, 108),
-                        Gdiplus::Color(255, 99, 102, 241));
+                        Gdiplus::Color(ctrl_alpha, 29, 37, 84),
+                        Gdiplus::Color(ctrl_alpha, 45, 38, 108),
+                        Gdiplus::Color(ctrl_alpha, 9, 213, 238));
     } else {
       FillRoundRect(g, rc_zh.X, rc_zh.Y, rc_zh.Width, rc_zh.Height, 8.0f,
-                    hover_main_ == HIT_LANG_ZH ? c_elev_hov : Gdiplus::Color(255, 21, 32, 54),
-                    c_border);
+                    (!locked && hover_main_ == HIT_LANG_ZH) ? c_elev_hov
+                                                            : Gdiplus::Color(ctrl_alpha, 21, 32, 54),
+                    Gdiplus::Color(ctrl_alpha, 43, 61, 94));
     }
     if (selected_lang_ == AsrLang::kEn) {
       FillGradRoundRect(g, rc_en.X, rc_en.Y, rc_en.Width, rc_en.Height, 8.0f,
-                        Gdiplus::Color(255, 29, 37, 84), Gdiplus::Color(255, 45, 38, 108),
-                        Gdiplus::Color(255, 99, 102, 241));
+                        Gdiplus::Color(ctrl_alpha, 29, 37, 84),
+                        Gdiplus::Color(ctrl_alpha, 45, 38, 108),
+                        Gdiplus::Color(ctrl_alpha, 9, 213, 238));
     } else {
       FillRoundRect(g, rc_en.X, rc_en.Y, rc_en.Width, rc_en.Height, 8.0f,
-                    hover_main_ == HIT_LANG_EN ? c_elev_hov : Gdiplus::Color(255, 21, 32, 54),
-                    c_border);
+                    (!locked && hover_main_ == HIT_LANG_EN) ? c_elev_hov
+                                                            : Gdiplus::Color(ctrl_alpha, 21, 32, 54),
+                    Gdiplus::Color(ctrl_alpha, 43, 61, 94));
     }
     std::wstring zh_lbl = Utf8ToWide("\xE2\x97\x8F  Chinese (ZH-28M)");
     std::wstring en_lbl = Utf8ToWide("\xE2\x97\x8F  English (EN-24M)");
-    g.DrawString(zh_lbl.c_str(), -1, &f_btn, rc_zh, &sf_center, &br_text);
-    g.DrawString(en_lbl.c_str(), -1, &f_btn, rc_en, &sf_center, &br_text);
-    main_hits_.push_back({HIT_LANG_ZH, rc_zh});
-    main_hits_.push_back({HIT_LANG_EN, rc_en});
+    g.DrawString(zh_lbl.c_str(), -1, &f_btn, rc_zh, &sf_center, locked ? &br_dim : &br_text);
+    g.DrawString(en_lbl.c_str(), -1, &f_btn, rc_en, &sf_center, locked ? &br_dim : &br_text);
+    if (!locked) {
+      main_hits_.push_back({HIT_LANG_ZH, rc_zh});
+      main_hits_.push_back({HIT_LANG_EN, rc_en});
+    }
 
     // Mode + CPU Threads Row
-    float mode_area_w = w - 40.0f - 28.0f - 166.0f;
+    float cpu_caption_w = locked ? 82.0f : 38.0f;
+    float mode_area_w = w - 40.0f - 28.0f - (cpu_caption_w + 128.0f);
     float mode_btn_w = (mode_area_w - 10.0f) * 0.5f;
-    Gdiplus::RectF rc_mstream(34.0f, cy + 52.0f, mode_btn_w, 32.0f);
-    Gdiplus::RectF rc_moff(34.0f + mode_btn_w + 10.0f, cy + 52.0f, mode_btn_w, 32.0f);
+    Gdiplus::RectF rc_mstream(34.0f, cy + 51.0f, mode_btn_w, 32.0f);
+    Gdiplus::RectF rc_moff(34.0f + mode_btn_w + 10.0f, cy + 51.0f, mode_btn_w, 32.0f);
 
-    if (selected_mode_ == AsrMode::kStreaming) {
+    Gdiplus::SolidBrush br_cyan_mode(Gdiplus::Color(ctrl_alpha, 9, 213, 238));
+    if (is_stream) {
       FillRoundRect(g, rc_mstream.X, rc_mstream.Y, rc_mstream.Width, rc_mstream.Height, 8.0f,
-                    Gdiplus::Color(255, 14, 46, 71), c_cyan);
-      g.DrawString(L"Streaming (60 ms)", -1, &f_btn, rc_mstream, &sf_center, &br_cyan);
+                    Gdiplus::Color(ctrl_alpha, 14, 46, 71), Gdiplus::Color(ctrl_alpha, 9, 213, 238));
+      g.DrawString(L"Streaming (60 ms)", -1, &f_btn, rc_mstream, &sf_center, &br_cyan_mode);
     } else {
       FillRoundRect(g, rc_mstream.X, rc_mstream.Y, rc_mstream.Width, rc_mstream.Height, 8.0f,
-                    Gdiplus::Color(255, 21, 32, 54), c_border);
-      g.DrawString(L"Streaming (60 ms)", -1, &f_btn, rc_mstream, &sf_center, &br_sub);
+                    Gdiplus::Color(ctrl_alpha, 21, 32, 54), Gdiplus::Color(ctrl_alpha, 43, 61, 94));
+      g.DrawString(L"Streaming (60 ms)", -1, &f_btn, rc_mstream, &sf_center, locked ? &br_dim : &br_sub);
     }
 
-    if (selected_mode_ == AsrMode::kOffline) {
+    if (!is_stream) {
       FillRoundRect(g, rc_moff.X, rc_moff.Y, rc_moff.Width, rc_moff.Height, 8.0f,
-                    Gdiplus::Color(255, 14, 46, 71), c_cyan);
-      g.DrawString(L"Offline File", -1, &f_btn, rc_moff, &sf_center, &br_cyan);
+                    Gdiplus::Color(ctrl_alpha, 14, 46, 71), Gdiplus::Color(ctrl_alpha, 9, 213, 238));
+      g.DrawString(L"Offline File", -1, &f_btn, rc_moff, &sf_center, &br_cyan_mode);
     } else {
       FillRoundRect(g, rc_moff.X, rc_moff.Y, rc_moff.Width, rc_moff.Height, 8.0f,
-                    Gdiplus::Color(255, 21, 32, 54), c_border);
-      g.DrawString(L"Offline File", -1, &f_btn, rc_moff, &sf_center, &br_sub);
+                    Gdiplus::Color(ctrl_alpha, 21, 32, 54), Gdiplus::Color(ctrl_alpha, 43, 61, 94));
+      g.DrawString(L"Offline File", -1, &f_btn, rc_moff, &sf_center, locked ? &br_dim : &br_sub);
     }
-    main_hits_.push_back({HIT_MODE_STREAM, rc_mstream});
-    main_hits_.push_back({HIT_MODE_OFFLINE, rc_moff});
+    if (!locked) {
+      main_hits_.push_back({HIT_MODE_STREAM, rc_mstream});
+      main_hits_.push_back({HIT_MODE_OFFLINE, rc_moff});
+    }
 
-    float tx_base = rc_moff.X + rc_moff.Width + 14.0f;
-    Gdiplus::RectF rc_cpu_lbl(tx_base, cy + 52.0f, 36.0f, 32.0f);
-    g.DrawString(L"CPU:", -1, &f_sub, rc_cpu_lbl, &sf_left, &br_sub);
+    float tx_base = rc_moff.X + rc_moff.Width + 12.0f;
+    Gdiplus::RectF rc_cpu_lbl(tx_base, cy + 51.0f, cpu_caption_w, 32.0f);
+    if (locked) {
+      g.DrawString(L"LOCK \xB7 CPU:", -1, &f_cap, rc_cpu_lbl, &sf_left, &br_amber);
+    } else {
+      g.DrawString(L"CPU:", -1, &f_sub, rc_cpu_lbl, &sf_left, &br_sub);
+    }
 
     const int tvals[3] = {1, 2, 4};
     const int thits[3] = {HIT_THREAD_1, HIT_THREAD_2, HIT_THREAD_4};
     for (int i = 0; i < 3; ++i) {
-      Gdiplus::RectF trc(tx_base + 38.0f + i * 39.0f, cy + 53.0f, 34.0f, 30.0f);
+      Gdiplus::RectF trc(tx_base + cpu_caption_w + 2.0f + i * 38.0f, cy + 52.0f, 34.0f, 30.0f);
       bool sel = (num_threads_ == tvals[i]);
       FillRoundRect(g, trc.X, trc.Y, trc.Width, trc.Height, 7.0f,
-                    sel ? Gdiplus::Color(255, 29, 78, 216) : Gdiplus::Color(255, 21, 32, 54),
-                    sel ? c_blue : c_border);
+                    sel ? Gdiplus::Color(ctrl_alpha, 29, 78, 216)
+                        : Gdiplus::Color(ctrl_alpha, 21, 32, 54),
+                    sel ? Gdiplus::Color(ctrl_alpha, 59, 130, 246)
+                        : Gdiplus::Color(ctrl_alpha, 43, 61, 94));
       wchar_t tbuf[8];
       swprintf(tbuf, 8, L"%dT", tvals[i]);
-      g.DrawString(tbuf, -1, &f_mono_b, trc, &sf_center, &br_text);
-      main_hits_.push_back({thits[i], trc});
+      g.DrawString(tbuf, -1, &f_mono_b, trc, &sf_center, locked ? &br_dim : &br_text);
+      if (!locked) {
+        main_hits_.push_back({thits[i], trc});
+      }
     }
 
     // 3. Action Bar Card
-    float ay = 176.0f;
-    FillRoundRect(g, 20.0f, ay, w - 40.0f, 60.0f, 11.0f, c_card, c_border);
-    float act_w = (w - 40.0f - 28.0f - 24.0f) / 3.0f;
-    Gdiplus::RectF rc_mic(34.0f, ay + 11.0f, act_w, 38.0f);
-    Gdiplus::RectF rc_smp(34.0f + act_w + 12.0f, ay + 11.0f, act_w, 38.0f);
-    Gdiplus::RectF rc_wav(34.0f + (act_w + 12.0f) * 2.0f, ay + 11.0f, act_w, 38.0f);
+    float ay = 170.0f;
+    FillRoundRect(g, 20.0f, ay, w - 40.0f, 58.0f, 11.0f, c_card, c_border);
 
-    if (mic_running_.load()) {
-      FillRoundRect(g, rc_mic.X, rc_mic.Y, rc_mic.Width, rc_mic.Height, 8.0f,
-                    Gdiplus::Color(255, 220, 38, 38), Gdiplus::Color(255, 248, 113, 113));
-      g.DrawString(L"Stop Live Mic", -1, &f_btn, rc_mic, &sf_center, &br_text);
+    if (is_stream) {
+      float act_w = (w - 40.0f - 28.0f - 24.0f) / 3.0f;
+      Gdiplus::RectF rc_mic(34.0f, ay + 10.0f, act_w, 38.0f);
+      Gdiplus::RectF rc_smp(34.0f + act_w + 12.0f, ay + 10.0f, act_w, 38.0f);
+      Gdiplus::RectF rc_wav(34.0f + (act_w + 12.0f) * 2.0f, ay + 10.0f, act_w, 38.0f);
+
+      if (is_mic) {
+        FillRoundRect(g, rc_mic.X, rc_mic.Y, rc_mic.Width, rc_mic.Height, 8.0f,
+                      Gdiplus::Color(255, 220, 38, 38), Gdiplus::Color(255, 248, 113, 113));
+        g.DrawString(L"Stop Mic", -1, &f_btn, rc_mic, &sf_center, &br_text);
+        main_hits_.push_back({HIT_LIVE_MIC, rc_mic});
+      } else if (busy_.load()) {
+        FillRoundRect(g, rc_mic.X, rc_mic.Y, rc_mic.Width, rc_mic.Height, 8.0f,
+                      Gdiplus::Color(120, 26, 43, 69), Gdiplus::Color(120, 42, 66, 102));
+        g.DrawString(L"Start Live Mic", -1, &f_btn, rc_mic, &sf_center, &br_dim);
+      } else {
+        FillGradRoundRect(g, rc_mic.X, rc_mic.Y, rc_mic.Width, rc_mic.Height, 8.0f,
+                          Gdiplus::Color(255, 56, 189, 248), Gdiplus::Color(255, 59, 130, 246),
+                          Gdiplus::Color(255, 96, 165, 250));
+        g.DrawString(L"Start Live Mic", -1, &f_btn, rc_mic, &sf_center, &br_dark);
+        main_hits_.push_back({HIT_LIVE_MIC, rc_mic});
+      }
+
+      FillRoundRect(g, rc_smp.X, rc_smp.Y, rc_smp.Width, rc_smp.Height, 8.0f,
+                    (!locked && hover_main_ == HIT_SAMPLE) ? c_elev_hov
+                                                           : Gdiplus::Color(ctrl_alpha, 21, 34, 56),
+                    Gdiplus::Color(ctrl_alpha, 9, 213, 238));
+      g.DrawString(L"Sample (4.0s)", -1, &f_btn, rc_smp, &sf_center, locked ? &br_dim : &br_text);
+
+      FillRoundRect(g, rc_wav.X, rc_wav.Y, rc_wav.Width, rc_wav.Height, 8.0f,
+                    (!locked && hover_main_ == HIT_SELECT_WAV)
+                        ? c_elev_hov
+                        : Gdiplus::Color(ctrl_alpha, 21, 34, 56),
+                    Gdiplus::Color(ctrl_alpha, 43, 61, 94));
+      g.DrawString(L"Stream WAV...", -1, &f_btn, rc_wav, &sf_center, locked ? &br_dim : &br_sub);
+
+      if (!locked) {
+        main_hits_.push_back({HIT_SAMPLE, rc_smp});
+        main_hits_.push_back({HIT_SELECT_WAV, rc_wav});
+      }
     } else {
-      FillGradRoundRect(g, rc_mic.X, rc_mic.Y, rc_mic.Width, rc_mic.Height, 8.0f,
-                        Gdiplus::Color(255, 56, 189, 248), Gdiplus::Color(255, 59, 130, 246),
-                        Gdiplus::Color(255, 96, 165, 250));
-      g.DrawString(L"Start Live Mic", -1, &f_btn, rc_mic, &sf_center, &br_dark);
+      float act_w = (w - 40.0f - 28.0f - 12.0f) * 0.5f;
+      Gdiplus::RectF rc_smp(34.0f, ay + 10.0f, act_w, 38.0f);
+      Gdiplus::RectF rc_wav(34.0f + act_w + 12.0f, ay + 10.0f, act_w, 38.0f);
+
+      if (locked) {
+        FillRoundRect(g, rc_smp.X, rc_smp.Y, rc_smp.Width, rc_smp.Height, 8.0f,
+                      Gdiplus::Color(120, 26, 43, 69), Gdiplus::Color(120, 42, 66, 102));
+        g.DrawString(L"Transcribe Sample (4.0s)", -1, &f_btn, rc_smp, &sf_center, &br_dim);
+      } else {
+        FillGradRoundRect(g, rc_smp.X, rc_smp.Y, rc_smp.Width, rc_smp.Height, 8.0f,
+                          Gdiplus::Color(255, 56, 189, 248), Gdiplus::Color(255, 59, 130, 246),
+                          Gdiplus::Color(255, 96, 165, 250));
+        g.DrawString(L"Transcribe Sample (4.0s)", -1, &f_btn, rc_smp, &sf_center, &br_dark);
+        main_hits_.push_back({HIT_SAMPLE, rc_smp});
+      }
+
+      FillRoundRect(g, rc_wav.X, rc_wav.Y, rc_wav.Width, rc_wav.Height, 8.0f,
+                    (!locked && hover_main_ == HIT_SELECT_WAV)
+                        ? c_elev_hov
+                        : Gdiplus::Color(ctrl_alpha, 21, 34, 56),
+                    Gdiplus::Color(ctrl_alpha, 43, 61, 94));
+      g.DrawString(L"Select WAV File...", -1, &f_btn, rc_wav, &sf_center, locked ? &br_dim : &br_text);
+      if (!locked) {
+        main_hits_.push_back({HIT_SELECT_WAV, rc_wav});
+      }
     }
 
-    FillRoundRect(g, rc_smp.X, rc_smp.Y, rc_smp.Width, rc_smp.Height, 8.0f,
-                  hover_main_ == HIT_SAMPLE ? c_elev_hov : Gdiplus::Color(255, 21, 34, 56),
-                  Gdiplus::Color(255, 38, 72, 108));
-    g.DrawString(L"Sample (4.0s)", -1, &f_btn, rc_smp, &sf_center, &br_text);
-
-    FillRoundRect(g, rc_wav.X, rc_wav.Y, rc_wav.Width, rc_wav.Height, 8.0f,
-                  hover_main_ == HIT_SELECT_WAV ? c_elev_hov : Gdiplus::Color(255, 21, 34, 56),
-                  c_border);
-    g.DrawString(selected_mode_ == AsrMode::kStreaming ? L"Stream WAV..." : L"Select WAV...",
-                 -1, &f_btn, rc_wav, &sf_center, &br_text);
-
-    main_hits_.push_back({HIT_LIVE_MIC, rc_mic});
-    main_hits_.push_back({HIT_SAMPLE, rc_smp});
-    main_hits_.push_back({HIT_SELECT_WAV, rc_wav});
-
-    // 4. 4-Metric Windows Telemetry HUD
-    float my = 248.0f;
+    // 4. 4-Metric Isolated ASR vs System Load Telemetry HUD (Matches macOS dc2bb75)
+    float my = 240.0f;
+    float mh = 114.0f;
     float mw = (w - 40.0f - 30.0f) / 4.0f;
-    auto draw_metric = [&](int idx, const wchar_t *title, Gdiplus::Color dot_c,
-                           const std::wstring &val, const std::wstring &sub) {
+
+    auto draw_metric_card = [&](int idx,
+                                const wchar_t *title,
+                                const std::wstring &badge,
+                                Gdiplus::Color accent,
+                                const std::wstring &val,
+                                const std::wstring &primary_detail,
+                                const std::wstring &sys_detail) {
       float mx = 20.0f + idx * (mw + 10.0f);
-      FillRoundRect(g, mx, my, mw, 86.0f, 10.0f, c_card, c_border);
-      g.DrawString(title, -1, &f_cap, Gdiplus::PointF(mx + 12.0f, my + 10.0f), &br_sub);
-      Gdiplus::SolidBrush br_dot(dot_c);
-      g.FillEllipse(&br_dot, mx + mw - 19.0f, my + 12.0f, 7.0f, 7.0f);
-      g.DrawString(val.c_str(), -1, &f_mono_lg, Gdiplus::PointF(mx + 11.0f, my + 31.0f), &br_text);
-      g.DrawString(sub.c_str(), -1, &f_sub, Gdiplus::PointF(mx + 12.0f, my + 62.0f), &br_sub);
+      FillRoundRect(g, mx, my, mw, mh, 11.0f, c_card, c_border);
+
+      // Dot on top-right
+      Gdiplus::SolidBrush br_acc(accent);
+      float dot_x = mx + mw - 17.0f;
+      g.FillEllipse(&br_acc, dot_x, my + 12.5f, 6.5f, 6.5f);
+
+      float title_max_r = dot_x - 5.0f;
+      if (!badge.empty()) {
+        Gdiplus::RectF bmeas;
+        g.MeasureString(badge.c_str(), -1, &f_badge, Gdiplus::PointF(0.0f, 0.0f), &bmeas);
+        float bw = std::max(34.0f, bmeas.Width + 10.0f);
+        float bx = dot_x - 6.0f - bw;
+        Gdiplus::RectF brc(bx, my + 7.5f, bw, 16.5f);
+        FillRoundRect(g, brc.X, brc.Y, brc.Width, brc.Height, 8.0f,
+                      Gdiplus::Color(42, accent.GetR(), accent.GetG(), accent.GetB()),
+                      Gdiplus::Color(90, accent.GetR(), accent.GetG(), accent.GetB()));
+        g.DrawString(badge.c_str(), -1, &f_badge, brc, &sf_center, &br_acc);
+        title_max_r = bx - 4.0f;
+      }
+
+      Gdiplus::RectF rc_t(mx + 11.0f, my + 7.0f, std::max(40.0f, title_max_r - (mx + 11.0f)), 18.0f);
+      DrawFitStringLeft(g, title, ui_font_.get(), 10.5f, 8.5f, Gdiplus::FontStyleBold, rc_t, &br_sub);
+
+      Gdiplus::RectF rc_v(mx + 10.0f, my + 27.0f, mw - 20.0f, 28.0f);
+      DrawFitStringLeft(g, val, mono_font_.get(), 20.5f, 15.0f, Gdiplus::FontStyleBold, rc_v, &br_text);
+
+      Gdiplus::SolidBrush br_prim(Gdiplus::Color(242, accent.GetR(), accent.GetG(), accent.GetB()));
+      Gdiplus::RectF rc_p(mx + 11.0f, my + 57.0f, mw - 21.0f, 18.0f);
+      DrawFitStringLeft(g, primary_detail, mono_font_.get(), 10.2f, 8.2f,
+                        Gdiplus::FontStyleBold, rc_p, &br_prim);
+
+      Gdiplus::Pen div_pen(Gdiplus::Color(165, 43, 61, 94), 1.0f);
+      g.DrawLine(&div_pen, mx + 11.0f, my + 81.0f, mx + mw - 11.0f, my + 81.0f);
+
+      Gdiplus::SolidBrush br_sys(Gdiplus::Color(224, 162, 178, 204));
+      Gdiplus::RectF rc_s(mx + 11.0f, my + 87.0f, mw - 21.0f, 18.0f);
+      DrawFitStringLeft(g, sys_detail, mono_font_.get(), 9.8f, 8.0f,
+                        Gdiplus::FontStyleRegular, rc_s, &br_sys);
     };
 
-    wchar_t b_rtf[32] = L"--", b_ttft[32] = L"--", b_mem[32] = L"--", b_cpu[32] = L"--";
-    if (telemetry_.has_run) {
-      swprintf(b_rtf, 32, L"%.4f", telemetry_.rtf);
-      swprintf(b_ttft, 32, L"%.1f ms", telemetry_.first_token_ms);
-      swprintf(b_mem, 32, L"%.1f MB", telemetry_.mem_ws_mb);
-      swprintf(b_cpu, 32, L"%.1f %%", telemetry_.cpu_percent);
-    } else {
-      swprintf(b_mem, 32, L"%.1f MB", ReadWinWorkingSetMb());
+    char cbuf[128];
+
+    // Card 0: RTF
+    std::wstring rtf_badge;
+    if (telemetry_.rtf > 0.0001) {
+      snprintf(cbuf, sizeof(cbuf), "%.1fx RT", 1.0 / telemetry_.rtf);
+      rtf_badge = Utf8ToWide(cbuf);
     }
-
-    wchar_t cpu_sub[32];
-    swprintf(cpu_sub, 32, L"%d-Thread Engine", num_threads_);
-
-    draw_metric(0, L"RTF", c_cyan, b_rtf, L"compute / audio");
-    draw_metric(1, selected_mode_ == AsrMode::kStreaming ? L"FIRST TOKEN (TTFT)" : L"DECODE LATENCY",
-                c_blue, b_ttft,
-                selected_mode_ == AsrMode::kStreaming ? L"Streaming Response" : L"Offline Batch");
-    draw_metric(2, L"MEMORY (WS)", c_green, b_mem, L"Win32 WorkingSet");
-    draw_metric(3, L"CPU LOAD", c_violet, b_cpu, cpu_sub);
-
-    // 5. Summary Strip
-    float sy = 344.0f;
-    FillRoundRect(g, 20.0f, sy, w - 40.0f, 30.0f, 8.0f,
-                  Gdiplus::Color(255, 17, 26, 44), c_border);
-    char strip_c[160];
-    if (telemetry_.has_run) {
-      snprintf(strip_c, sizeof(strip_c),
-               "Cold Load: %.1f ms  \xC2\xB7  Audio: %.2f s  \xC2\xB7  Compute: %.1f ms",
-               telemetry_.cold_load_ms, telemetry_.audio_sec, telemetry_.decode_ms);
+    snprintf(cbuf, sizeof(cbuf), "%.4f", telemetry_.rtf);
+    std::wstring rtf_val = Utf8ToWide(cbuf);
+    if (telemetry_.decode_ms > 0.0) {
+      snprintf(cbuf, sizeof(cbuf), "Compute %.1f ms / %.1f s",
+               telemetry_.decode_ms, telemetry_.audio_sec);
     } else {
-      snprintf(strip_c, sizeof(strip_c),
-               "Cold Load: --  \xC2\xB7  Audio: 0.00 s  \xC2\xB7  Compute: --");
+      snprintf(cbuf, sizeof(cbuf), "ASR Compute / Audio");
     }
-    std::wstring strip_w = Utf8ToWide(strip_c);
-    Gdiplus::RectF rc_strip_l(32.0f, sy, 560.0f, 30.0f);
-    g.DrawString(strip_w.c_str(), -1, &f_mono_sm, rc_strip_l, &sf_left, &br_sub);
+    std::wstring rtf_prim = Utf8ToWide(cbuf);
+    snprintf(cbuf, sizeof(cbuf), "Cold Load: %.1f ms", telemetry_.cold_load_ms);
+    std::wstring rtf_sys = Utf8ToWide(cbuf);
+    draw_metric_card(0, L"RTF", rtf_badge, c_cyan, rtf_val, rtf_prim, rtf_sys);
 
-    wchar_t vad_w[64];
-    swprintf(vad_w, 64, L"Silero VAD: %d seg", telemetry_.vad_segments);
-    Gdiplus::RectF rc_strip_r(w - 220.0f, sy, 188.0f, 30.0f);
-    g.DrawString(vad_w, -1, &f_mono_b, rc_strip_r, &sf_right, &br_cyan);
+    // Card 1: Latency (TTFT vs Decode Latency)
+    const wchar_t *lat_title = is_stream ? L"FIRST TOKEN (TTFT)" : L"DECODE LATENCY";
+    std::wstring lat_badge = is_stream ? L"60ms" : L"VAD";
+    double lat_v = is_stream ? telemetry_.first_token_ms : telemetry_.decode_ms;
+    snprintf(cbuf, sizeof(cbuf), "%.1f ms", lat_v);
+    std::wstring lat_val = Utf8ToWide(cbuf);
+    if (is_stream) {
+      snprintf(cbuf, sizeof(cbuf), "Total Compute: %.1f ms", telemetry_.decode_ms);
+    } else {
+      snprintf(cbuf, sizeof(cbuf), "VAD + Segment Decode");
+    }
+    std::wstring lat_prim = Utf8ToWide(cbuf);
+    snprintf(cbuf, sizeof(cbuf), "Silero VAD: %d seg", telemetry_.vad_segments);
+    std::wstring lat_sys = Utf8ToWide(cbuf);
+    draw_metric_card(1, lat_title, lat_badge, c_blue, lat_val, lat_prim, lat_sys);
 
-    // 6. Transcript Output Card
-    float ty = 386.0f;
-    float th = h - ty - 42.0f;
+    // Card 2: ASR Memory vs System RAM
+    std::wstring mem_badge = is_mic
+        ? L"LIVE"
+        : (telemetry_.has_run ? (telemetry_.last_run_was_file ? L"FILE AVG" : L"MIC") : L"IDLE");
+    double mem_head = (telemetry_.has_run && telemetry_.last_run_was_file && !is_mic)
+        ? telemetry_.asr_mem_avg_mb
+        : telemetry_.asr_mem_current_mb;
+    snprintf(cbuf, sizeof(cbuf), "%.1f MB", mem_head);
+    std::wstring mem_val = Utf8ToWide(cbuf);
+    if (telemetry_.has_run) {
+      snprintf(cbuf, sizeof(cbuf), "ASR Avg %.1f \xC2\xB7 Peak %.1f MB",
+               telemetry_.asr_mem_avg_mb, telemetry_.asr_mem_peak_mb);
+    } else if (telemetry_.asr_mem_current_mb > 0.1) {
+      snprintf(cbuf, sizeof(cbuf), "ASR Model Resident (Idle)");
+    } else if (active_st.installed) {
+      snprintf(cbuf, sizeof(cbuf), "ASR Standby (Ready)");
+    } else {
+      snprintf(cbuf, sizeof(cbuf), "No ASR Model Installed");
+    }
+    std::wstring mem_prim = Utf8ToWide(cbuf);
+    double sys_mem_pct = (telemetry_.sys_mem_total_gb > 0.0)
+        ? (telemetry_.sys_mem_used_gb * 100.0 / telemetry_.sys_mem_total_gb)
+        : 0.0;
+    snprintf(cbuf, sizeof(cbuf), "Sys %.1f/%.0f GB (%.0f%%) \xC2\xB7 UI %.0fM",
+             telemetry_.sys_mem_used_gb, telemetry_.sys_mem_total_gb,
+             sys_mem_pct, telemetry_.ui_shell_mb);
+    std::wstring mem_sys = Utf8ToWide(cbuf);
+    draw_metric_card(2, L"ASR MEMORY", mem_badge, c_green, mem_val, mem_prim, mem_sys);
+
+    // Card 3: ASR CPU Load vs System Other CPU
+    if (is_mic) {
+      snprintf(cbuf, sizeof(cbuf), "LIVE %dT", num_threads_);
+    } else if (telemetry_.has_run && telemetry_.last_run_was_file) {
+      snprintf(cbuf, sizeof(cbuf), "AVG %dT", num_threads_);
+    } else {
+      snprintf(cbuf, sizeof(cbuf), "%dT", num_threads_);
+    }
+    std::wstring cpu_badge = Utf8ToWide(cbuf);
+    double cpu_head = is_mic
+        ? telemetry_.asr_cpu_current_pct
+        : ((telemetry_.has_run && telemetry_.last_run_was_file)
+               ? telemetry_.asr_cpu_avg_pct
+               : telemetry_.asr_cpu_current_pct);
+    snprintf(cbuf, sizeof(cbuf), "%.1f %%", cpu_head);
+    std::wstring cpu_val = Utf8ToWide(cbuf);
+    if (telemetry_.has_run) {
+      snprintf(cbuf, sizeof(cbuf), "ASR Avg %.1f%% \xC2\xB7 Peak %.1f%%",
+               telemetry_.asr_cpu_avg_pct, telemetry_.asr_cpu_peak_pct);
+    } else {
+      snprintf(cbuf, sizeof(cbuf), "ASR Idle (%d-Thread Engine)", num_threads_);
+    }
+    std::wstring cpu_prim = Utf8ToWide(cbuf);
+    snprintf(cbuf, sizeof(cbuf), "Sys Other %.1f%% \xC2\xB7 %d-Core",
+             telemetry_.sys_cpu_other_pct, std::max(1, telemetry_.sys_logical_cores));
+    std::wstring cpu_sys = Utf8ToWide(cbuf);
+    draw_metric_card(3, L"ASR CPU LOAD", cpu_badge, c_violet, cpu_val, cpu_prim, cpu_sys);
+
+    // 5. Transcript Output Card
+    float ty = 366.0f;
+    float th = h - ty - 40.0f;
     FillRoundRect(g, 20.0f, ty, w - 40.0f, th, 11.0f, c_card, c_border);
 
-    g.DrawString(L"TRANSCRIPT OUTPUT", -1, &f_cap, Gdiplus::PointF(34.0f, ty + 15.0f), &br_sub);
+    g.DrawString(L"TRANSCRIPT OUTPUT", -1, &f_cap, Gdiplus::PointF(34.0f, ty + 14.0f), &br_sub);
+    Gdiplus::RectF tx_hdr_meas;
+    g.MeasureString(L"TRANSCRIPT OUTPUT", -1, &f_cap, Gdiplus::PointF(0.0f, 0.0f), &tx_hdr_meas);
 
     std::wstring src_w = Utf8ToWide(tx_source_tag_);
-    float pill_w = std::max(120.0f, static_cast<float>(src_w.size()) * 7.4f + 20.0f);
-    Gdiplus::RectF rc_src(165.0f, ty + 11.0f, pill_w, 22.0f);
+    Gdiplus::RectF src_meas;
+    g.MeasureString(src_w.c_str(), -1, &f_mono_sm, Gdiplus::PointF(0.0f, 0.0f), &src_meas);
+    float pill_w = std::min(360.0f, std::max(72.0f, src_meas.Width + 18.0f));
+    float src_x = 34.0f + tx_hdr_meas.Width + 10.0f;
+    Gdiplus::RectF rc_src(src_x, ty + 10.0f, pill_w, 22.0f);
     FillRoundRect(g, rc_src.X, rc_src.Y, rc_src.Width, rc_src.Height, 10.0f,
                   Gdiplus::Color(255, 14, 41, 61), Gdiplus::Color(255, 22, 78, 99));
     g.DrawString(src_w.c_str(), -1, &f_mono_sm, rc_src, &sf_center, &br_cyan);
 
-    Gdiplus::RectF rc_clear(w - 92.0f, ty + 10.0f, 58.0f, 25.0f);
-    Gdiplus::RectF rc_copy(rc_clear.X - 66.0f, ty + 10.0f, 58.0f, 25.0f);
+    Gdiplus::RectF rc_clear(w - 92.0f, ty + 9.0f, 58.0f, 25.0f);
+    Gdiplus::RectF rc_copy(rc_clear.X - 66.0f, ty + 9.0f, 58.0f, 25.0f);
     FillRoundRect(g, rc_copy.X, rc_copy.Y, rc_copy.Width, rc_copy.Height, 6.0f,
                   hover_main_ == HIT_COPY ? c_elev_hov : c_elev, c_border);
     FillRoundRect(g, rc_clear.X, rc_clear.Y, rc_clear.Width, rc_clear.Height, 6.0f,
@@ -1906,7 +2883,7 @@ class OpenAsrWinApp {
     main_hits_.push_back({HIT_COPY, rc_copy});
     main_hits_.push_back({HIT_CLEAR, rc_clear});
 
-    Gdiplus::RectF rc_tx_body(34.0f, ty + 46.0f, w - 68.0f, th - 58.0f);
+    Gdiplus::RectF rc_tx_body(34.0f, ty + 44.0f, w - 68.0f, th - 56.0f);
     if (!current_transcript_.empty()) {
       std::wstring tx_w = Utf8ToWide(current_transcript_);
       g.DrawString(tx_w.c_str(), -1, &f_tx, rc_tx_body, nullptr, &br_text);
@@ -1918,8 +2895,8 @@ class OpenAsrWinApp {
       g.DrawString(ph.c_str(), -1, &f_sub, rc_tx_body, nullptr, &br_sub);
     }
 
-    // 7. Footer Bar
-    float fy = h - 30.0f;
+    // 6. Footer Bar
+    float fy = h - 29.0f;
     Gdiplus::SolidBrush br_fdot(active_st.installed ? c_green : c_amber);
     g.FillEllipse(&br_fdot, 22.0f, fy + 6.0f, 8.0f, 8.0f);
     std::wstring foot_w = Utf8ToWide(footer_status_);
@@ -1943,13 +2920,16 @@ class OpenAsrWinApp {
     const Gdiplus::Color c_bg(255, 11, 18, 32);
     const Gdiplus::Color c_card(255, 19, 29, 48);
     const Gdiplus::Color c_elev(255, 25, 38, 62);
-    const Gdiplus::Color c_border(255, 38, 56, 86);
+    const Gdiplus::Color c_elev_hov(255, 34, 52, 84);
+    const Gdiplus::Color c_border(255, 43, 61, 94);
     const Gdiplus::Color c_text(255, 244, 247, 252);
-    const Gdiplus::Color c_sub(255, 155, 173, 201);
+    const Gdiplus::Color c_sub(255, 162, 178, 204);
     const Gdiplus::Color c_cyan(255, 9, 213, 238);
     const Gdiplus::Color c_blue(255, 37, 99, 235);
     const Gdiplus::Color c_green(255, 16, 185, 129);
     const Gdiplus::Color c_amber(255, 245, 158, 11);
+    const Gdiplus::Color c_red_soft(255, 44, 21, 30);
+    const Gdiplus::Color c_red_bdr(255, 127, 29, 29);
 
     g.Clear(c_bg);
     modal_hits_.clear();
@@ -1957,12 +2937,13 @@ class OpenAsrWinApp {
     Gdiplus::Font f_title(ui_font_.get(), 17.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::Font f_h(ui_font_.get(), 13.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
     Gdiplus::Font f_sub(ui_font_.get(), 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::Font f_btn(ui_font_.get(), 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    Gdiplus::Font f_mono(mono_font_.get(), 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font f_btn(ui_font_.get(), 11.8f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font f_mono(mono_font_.get(), 11.2f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
     Gdiplus::SolidBrush br_text(c_text);
     Gdiplus::SolidBrush br_sub(c_sub);
     Gdiplus::SolidBrush br_cyan(c_cyan);
+    Gdiplus::SolidBrush br_red(Gdiplus::Color(255, 248, 113, 113));
     Gdiplus::SolidBrush br_dark(Gdiplus::Color(255, 8, 16, 30));
 
     Gdiplus::StringFormat sf_center;
@@ -1973,6 +2954,7 @@ class OpenAsrWinApp {
     sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
     sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
 
     // Header
     std::wstring hdr_w = Utf8ToWide("Model Manager \xC2\xB7 Gated MNN Weights");
@@ -1982,7 +2964,8 @@ class OpenAsrWinApp {
     g.DrawString(sub_w.c_str(), -1, &f_sub, Gdiplus::PointF(20.0f, 38.0f), &br_sub);
 
     Gdiplus::RectF rc_done(w - 86.0f, 16.0f, 66.0f, 30.0f);
-    FillRoundRect(g, rc_done.X, rc_done.Y, rc_done.Width, rc_done.Height, 15.0f, c_elev, c_cyan);
+    FillRoundRect(g, rc_done.X, rc_done.Y, rc_done.Width, rc_done.Height, 15.0f,
+                  hover_modal_ == MHIT_DONE ? c_elev_hov : c_elev, c_cyan);
     g.DrawString(L"Done", -1, &f_btn, rc_done, &sf_center, &br_cyan);
     modal_hits_.push_back({MHIT_DONE, rc_done});
 
@@ -2025,8 +3008,10 @@ class OpenAsrWinApp {
 
     Gdiplus::RectF rc_hf(32.0f, y + 81.0f, 198.0f, 27.0f);
     Gdiplus::RectF rc_cm(240.0f, y + 81.0f, 198.0f, 27.0f);
-    FillRoundRect(g, rc_hf.X, rc_hf.Y, rc_hf.Width, rc_hf.Height, 7.0f, c_elev, c_border);
-    FillRoundRect(g, rc_cm.X, rc_cm.Y, rc_cm.Width, rc_cm.Height, 7.0f, c_elev, c_border);
+    FillRoundRect(g, rc_hf.X, rc_hf.Y, rc_hf.Width, rc_hf.Height, 7.0f,
+                  hover_modal_ == MHIT_OPEN_HF ? c_elev_hov : c_elev, c_border);
+    FillRoundRect(g, rc_cm.X, rc_cm.Y, rc_cm.Width, rc_cm.Height, 7.0f,
+                  hover_modal_ == MHIT_OPEN_COMM ? c_elev_hov : c_elev, c_border);
     g.DrawString(L"Open Hugging Face Models", -1, &f_btn, rc_hf, &sf_center, &br_text);
     g.DrawString(L"Commercial License Portal", -1, &f_btn, rc_cm, &sf_center, &br_cyan);
     modal_hits_.push_back({MHIT_OPEN_HF, rc_hf});
@@ -2054,7 +3039,8 @@ class OpenAsrWinApp {
     Gdiplus::RectF rc_zzh(32.0f, y + 67.0f, 178.0f, 28.0f);
     Gdiplus::RectF rc_zen(220.0f, y + 67.0f, 178.0f, 28.0f);
     FillRoundRect(g, rc_zzh.X, rc_zzh.Y, rc_zzh.Width, rc_zzh.Height, 7.0f, c_cyan, c_cyan);
-    FillRoundRect(g, rc_zen.X, rc_zen.Y, rc_zen.Width, rc_zen.Height, 7.0f, c_elev, c_border);
+    FillRoundRect(g, rc_zen.X, rc_zen.Y, rc_zen.Width, rc_zen.Height, 7.0f,
+                  hover_modal_ == MHIT_ZIP_EN ? c_elev_hov : c_elev, c_border);
     g.DrawString(L"Import ZH-28M .zip...", -1, &f_btn, rc_zzh, &sf_center, &br_dark);
     g.DrawString(L"Import EN-24M .zip...", -1, &f_btn, rc_zen, &sf_center, &br_text);
     modal_hits_.push_back({MHIT_ZIP_ZH, rc_zzh});
@@ -2070,7 +3056,7 @@ class OpenAsrWinApp {
         L"Streams gated model .zip over TLS from huggingface.co/voxnexusai into %LOCALAPPDATA%.",
         -1, &f_sub, Gdiplus::PointF(32.0f, y + 34.0f), &br_sub);
 
-    Gdiplus::RectF rc_tok(32.0f, y + 57.0f, w - 418.0f, 30.0f);
+    Gdiplus::RectF rc_tok(32.0f, y + 57.0f, w - 458.0f, 30.0f);
     FillRoundRect(g, rc_tok.X, rc_tok.Y, rc_tok.Width, rc_tok.Height, 7.0f,
                   c_bg, token_focused_ ? c_cyan : c_border);
     std::wstring tok_disp;
@@ -2091,9 +3077,10 @@ class OpenAsrWinApp {
     modal_hits_.push_back({MHIT_TOKEN_BOX, rc_tok});
 
     Gdiplus::RectF rc_paste(rc_tok.X + rc_tok.Width + 8.0f, y + 57.0f, 64.0f, 30.0f);
-    Gdiplus::RectF rc_dl_zh(rc_paste.X + 72.0f, y + 57.0f, 132.0f, 30.0f);
-    Gdiplus::RectF rc_dl_en(rc_dl_zh.X + 140.0f, y + 57.0f, 132.0f, 30.0f);
-    FillRoundRect(g, rc_paste.X, rc_paste.Y, rc_paste.Width, rc_paste.Height, 7.0f, c_elev, c_border);
+    Gdiplus::RectF rc_dl_zh(rc_paste.X + 72.0f, y + 57.0f, 152.0f, 30.0f);
+    Gdiplus::RectF rc_dl_en(rc_dl_zh.X + 160.0f, y + 57.0f, 152.0f, 30.0f);
+    FillRoundRect(g, rc_paste.X, rc_paste.Y, rc_paste.Width, rc_paste.Height, 7.0f,
+                  hover_modal_ == MHIT_PASTE_TOK ? c_elev_hov : c_elev, c_border);
     FillRoundRect(g, rc_dl_zh.X, rc_dl_zh.Y, rc_dl_zh.Width, rc_dl_zh.Height, 7.0f, c_blue, c_blue);
     FillRoundRect(g, rc_dl_en.X, rc_dl_en.Y, rc_dl_en.Width, rc_dl_en.Height, 7.0f, c_blue, c_blue);
     g.DrawString(L"Paste", -1, &f_btn, rc_paste, &sf_center, &br_text);
@@ -2103,50 +3090,68 @@ class OpenAsrWinApp {
     modal_hits_.push_back({MHIT_DL_ZH, rc_dl_zh});
     modal_hits_.push_back({MHIT_DL_EN, rc_dl_en});
 
-    // Channel 3 & 4: Folder Picker & %LOCALAPPDATA% Scan
+    // Channel 3 & 4: Folder Picker & Local Drop Folder (Open / Rescan / Clear)
     y = 452.0f;
-    FillRoundRect(g, 20.0f, y, w - 40.0f, 94.0f, 10.0f, c_card, c_border);
+    FillRoundRect(g, 20.0f, y, w - 40.0f, 108.0f, 10.0f, c_card, c_border);
     draw_num(32.0f, y + 10.0f, L"3");
-    g.DrawString(L"Select Unzipped Model Folder or Rescan %LOCALAPPDATA%",
+    g.DrawString(L"Local Folder Import & Drop Directory (%LOCALAPPDATA%)",
                  -1, &f_h, Gdiplus::PointF(58.0f, y + 11.0f), &br_text);
-    g.DrawString(
-        L"Pick an unzipped directory via SHBrowseForFolderW or rescan %LOCALAPPDATA%\\VoxNexusOpenASR\\models.",
-        -1, &f_sub, Gdiplus::PointF(32.0f, y + 34.0f), &br_sub);
+    std::wstring ch3_desc =
+        Utf8ToWide("Drop files/.zip into " + model_root_ + "\\{zh,en} or pick an unzipped folder:");
+    Gdiplus::RectF rc_ch3_d(32.0f, y + 34.0f, w - 64.0f, 20.0f);
+    g.DrawString(ch3_desc.c_str(), -1, &f_sub, rc_ch3_d, &sf_left, &br_sub);
 
-    Gdiplus::RectF rc_dzh(32.0f, y + 57.0f, 160.0f, 28.0f);
-    Gdiplus::RectF rc_den(202.0f, y + 57.0f, 160.0f, 28.0f);
-    Gdiplus::RectF rc_scan(372.0f, y + 57.0f, 196.0f, 28.0f);
-    FillRoundRect(g, rc_dzh.X, rc_dzh.Y, rc_dzh.Width, rc_dzh.Height, 7.0f, c_elev, c_border);
-    FillRoundRect(g, rc_den.X, rc_den.Y, rc_den.Width, rc_den.Height, 7.0f, c_elev, c_border);
-    FillRoundRect(g, rc_scan.X, rc_scan.Y, rc_scan.Width, rc_scan.Height, 7.0f, c_elev, c_cyan);
-    g.DrawString(L"Select ZH Folder...", -1, &f_btn, rc_dzh, &sf_center, &br_text);
-    g.DrawString(L"Select EN Folder...", -1, &f_btn, rc_den, &sf_center, &br_text);
-    g.DrawString(L"Rescan Local Directory", -1, &f_btn, rc_scan, &sf_center, &br_cyan);
+    Gdiplus::RectF rc_dzh(32.0f, y + 65.0f, 116.0f, 28.0f);
+    Gdiplus::RectF rc_den(156.0f, y + 65.0f, 116.0f, 28.0f);
+    Gdiplus::RectF rc_open(280.0f, y + 65.0f, 140.0f, 28.0f);
+    Gdiplus::RectF rc_scan(428.0f, y + 65.0f, 114.0f, 28.0f);
+    Gdiplus::RectF rc_clr(550.0f, y + 65.0f, 126.0f, 28.0f);
+
+    FillRoundRect(g, rc_dzh.X, rc_dzh.Y, rc_dzh.Width, rc_dzh.Height, 7.0f,
+                  hover_modal_ == MHIT_DIR_ZH ? c_elev_hov : c_elev, c_border);
+    FillRoundRect(g, rc_den.X, rc_den.Y, rc_den.Width, rc_den.Height, 7.0f,
+                  hover_modal_ == MHIT_DIR_EN ? c_elev_hov : c_elev, c_border);
+    FillRoundRect(g, rc_open.X, rc_open.Y, rc_open.Width, rc_open.Height, 7.0f,
+                  hover_modal_ == MHIT_OPEN_DROP ? c_elev_hov : c_elev, c_border);
+    FillRoundRect(g, rc_scan.X, rc_scan.Y, rc_scan.Width, rc_scan.Height, 7.0f,
+                  hover_modal_ == MHIT_RESCAN ? c_elev_hov : c_elev, c_cyan);
+    FillRoundRect(g, rc_clr.X, rc_clr.Y, rc_clr.Width, rc_clr.Height, 7.0f,
+                  c_red_soft, c_red_bdr);
+
+    g.DrawString(L"ZH Folder...", -1, &f_btn, rc_dzh, &sf_center, &br_text);
+    g.DrawString(L"EN Folder...", -1, &f_btn, rc_den, &sf_center, &br_text);
+    g.DrawString(L"Open Drop Folder", -1, &f_btn, rc_open, &sf_center, &br_text);
+    g.DrawString(L"Rescan Folder", -1, &f_btn, rc_scan, &sf_center, &br_cyan);
+    g.DrawString(L"Clear Models", -1, &f_btn, rc_clr, &sf_center, &br_red);
+
     modal_hits_.push_back({MHIT_DIR_ZH, rc_dzh});
     modal_hits_.push_back({MHIT_DIR_EN, rc_den});
+    modal_hits_.push_back({MHIT_OPEN_DROP, rc_open});
     modal_hits_.push_back({MHIT_RESCAN, rc_scan});
+    modal_hits_.push_back({MHIT_CLEAR_MODELS, rc_clr});
 
     // Bottom status banner
-    FillRoundRect(g, 20.0f, 556.0f, w - 40.0f, 48.0f, 8.0f,
+    FillRoundRect(g, 20.0f, 572.0f, w - 40.0f, 50.0f, 8.0f,
                   Gdiplus::Color(255, 16, 25, 42), c_border);
     std::wstring fb_w = Utf8ToWide(modal_feedback_);
-    Gdiplus::RectF rc_fb(32.0f, 562.0f, w - 64.0f, 36.0f);
+    Gdiplus::RectF rc_fb(32.0f, 578.0f, w - 64.0f, 38.0f);
     g.DrawString(fb_w.c_str(), -1, &f_mono, rc_fb, nullptr, &br_sub);
 
     return bmp;
   }
 
   void ShowManageModelsWindow(bool auto_mode) {
+    if (!auto_mode && IsConfigLocked()) return;
     if (hwnd_modal_) {
       SetForegroundWindow(hwnd_modal_);
       return;
     }
-    RECT rc = {0, 0, 700, 620};
+    RECT rc = {0, 0, 720, 640};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     AdjustWindowRect(&rc, style, FALSE);
     hwnd_modal_ = CreateWindowExW(
         0, L"VoxNexusOpenASRModalWnd", L"Manage Models - VoxNexus OpenASR", style,
-        90, 50, rc.right - rc.left, rc.bottom - rc.top,
+        90, 45, rc.right - rc.left, rc.bottom - rc.top,
         hwnd_main_, nullptr, hinst_, this);
     if (!hwnd_modal_) return;
     if (!auto_mode) EnableWindow(hwnd_main_, FALSE);
@@ -2167,7 +3172,7 @@ class OpenAsrWinApp {
       body += extra;
     }
     std::wstring wbody = Utf8ToWide(body);
-    MessageBoxW(hwnd_main_, wbody.c_str(), L"Privacy Guarantee & Open-Source Notices",
+    MessageBoxW(ActiveOwnerHwnd(), wbody.c_str(), L"Privacy Guarantee & Open-Source Notices",
                 MB_OK | MB_ICONINFORMATION);
   }
 
@@ -2188,6 +3193,9 @@ class OpenAsrWinApp {
   }
 
   void RunCliAutomation() {
+    PumpWinMessagesMs(120);
+    CalibrateMemoryMetricAndBaseline();
+
     std::string msg;
     if (!cli_.import_zip_zh.empty()) {
       if (!ImportZipForLang(AsrLang::kZh, cli_.import_zip_zh, &msg)) {
@@ -2206,13 +3214,14 @@ class OpenAsrWinApp {
       }
     }
 
+    RefreshSystemMemorySnapshot();
     InvalidateRect(hwnd_main_, nullptr, FALSE);
     PumpWinMessagesMs(120);
 
     if (!cli_.screenshot_models.empty()) {
       ShowManageModelsWindow(true);
       PumpWinMessagesMs(160);
-      auto mbmp = RenderManageModelsBitmap(700, 620);
+      auto mbmp = RenderManageModelsBitmap(720, 640);
       if (!SaveBitmapPngUtf8(mbmp.get(), cli_.screenshot_models)) {
         fprintf(stderr, "[autorun] Failed saving models PNG: %s\n",
                 cli_.screenshot_models.c_str());
@@ -2241,10 +3250,47 @@ class OpenAsrWinApp {
     std::vector<CaseResult> results;
     bool all_passed = (exit_code_ == 0);
 
-    if (!cli_.autorun.empty()) {
+    if (cli_.autorun == "thread-sweep") {
+      const int sweep_threads[3] = {2, 4, 1};
+      selected_lang_ = AsrLang::kZh;
+      selected_mode_ = AsrMode::kStreaming;
+      std::string wav = FindResource("sample_zh_16k.wav");
+      ModelStatus st = QueryModelStatus(AsrLang::kZh);
+      for (int t : sweep_threads) {
+        num_threads_ = t;
+        ResetRunTelemetryForConfigChange();
+        InvalidateRect(hwnd_main_, nullptr, FALSE);
+        PumpWinMessagesMs(60);
+
+        std::string txt, err;
+        TelemetrySnapshot tel;
+        bool ok = !wav.empty() &&
+                  ExecuteWavInference(AsrLang::kZh, AsrMode::kStreaming, num_threads_, wav, &txt, &tel, &err);
+        bool case_pass = ok && !TrimString(txt).empty() && st.has_license && st.has_notice;
+        if (!case_pass) all_passed = false;
+        if (ok) {
+          ApplyInferenceOutcome(AsrMode::kStreaming, "sample_zh_16k.wav", txt, tel);
+          InvalidateRect(hwnd_main_, nullptr, FALSE);
+          PumpWinMessagesMs(100);
+        }
+        CaseResult cr;
+        cr.case_id = "zh-stream-" + std::to_string(t) + "T";
+        cr.language = "zh";
+        cr.mode = "streaming";
+        cr.transcript = txt;
+        cr.telemetry = telemetry_;
+        cr.license_present = st.has_license;
+        cr.notice_present = st.has_notice;
+        cr.passed = case_pass;
+        results.push_back(cr);
+      }
+    } else if (!cli_.autorun.empty()) {
       for (const auto &sp : specs) {
         if (cli_.autorun != "all" && cli_.autorun != sp.id) continue;
-        selected_lang_ = sp.lang;
+        if (selected_lang_ != sp.lang) {
+          selected_lang_ = sp.lang;
+          ResetRunTelemetryForConfigChange();
+        }
         selected_mode_ = sp.mode;
 
         std::string wav = FindResource(sp.sample);
@@ -2279,7 +3325,7 @@ class OpenAsrWinApp {
         cr.language = (sp.lang == AsrLang::kZh) ? "zh" : "en";
         cr.mode = (sp.mode == AsrMode::kStreaming) ? "streaming" : "offline";
         cr.transcript = txt;
-        cr.telemetry = tel;
+        cr.telemetry = telemetry_;
         cr.license_present = st.has_license;
         cr.notice_present = st.has_notice;
         cr.passed = case_pass;
@@ -2327,7 +3373,17 @@ class OpenAsrWinApp {
           << "      \"firstTokenMs\": " << r.telemetry.first_token_ms << ",\n"
           << "      \"decodeMs\": " << r.telemetry.decode_ms << ",\n"
           << "      \"rtf\": " << r.telemetry.rtf << ",\n"
+          << "      \"asrMemAvgMb\": " << r.telemetry.asr_mem_avg_mb << ",\n"
+          << "      \"asrMemPeakMb\": " << r.telemetry.asr_mem_peak_mb << ",\n"
+          << "      \"uiShellMb\": " << r.telemetry.ui_shell_mb << ",\n"
           << "      \"workingSetMb\": " << r.telemetry.mem_ws_mb << ",\n"
+          << "      \"memoryMetric\": \"" << (use_private_usage_.load() ? "PrivateUsage" : "WorkingSetSize") << "\",\n"
+          << "      \"asrCpuAvgPct\": " << r.telemetry.asr_cpu_avg_pct << ",\n"
+          << "      \"asrCpuPeakPct\": " << r.telemetry.asr_cpu_peak_pct << ",\n"
+          << "      \"sysCpuOtherPct\": " << r.telemetry.sys_cpu_other_pct << ",\n"
+          << "      \"sysLogicalCores\": " << r.telemetry.sys_logical_cores << ",\n"
+          << "      \"sysMemUsedGb\": " << r.telemetry.sys_mem_used_gb << ",\n"
+          << "      \"sysMemTotalGb\": " << r.telemetry.sys_mem_total_gb << ",\n"
           << "      \"cpuPercent\": " << r.telemetry.cpu_percent << ",\n"
           << "      \"vadSegments\": " << r.telemetry.vad_segments << ",\n"
           << "      \"licensePresent\": " << (r.license_present ? "true" : "false") << ",\n"
@@ -2414,13 +3470,45 @@ class OpenAsrWinApp {
           self->RunCliAutomation();
           return 0;
         }
+        if (wp == TIMER_INIT_PRELOAD) {
+          KillTimer(hwnd, TIMER_INIT_PRELOAD);
+          self->CalibrateMemoryMetricAndBaseline();
+          self->PreloadActiveModelAsync();
+          return 0;
+        }
+        if (wp == TIMER_SYS_TELEM) {
+          self->PollSystemTelemetryTick();
+          return 0;
+        }
         break;
       case WM_DESTROY:
+        self->shutting_down_.store(true);
+        KillTimer(hwnd, TIMER_SYS_TELEM);
+        KillTimer(hwnd, TIMER_INIT_PRELOAD);
         self->StopLiveMic();
         PostQuitMessage(self->exit_code_);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+
+  void SelectLanguage(AsrLang lang) {
+    if (IsConfigLocked() || selected_lang_ == lang) return;
+    selected_lang_ = lang;
+    ResetRunTelemetryForConfigChange();
+    PreloadActiveModelAsync();
+  }
+
+  void SelectMode(AsrMode mode) {
+    if (IsConfigLocked() || selected_mode_ == mode) return;
+    selected_mode_ = mode;
+  }
+
+  void SelectThreads(int t) {
+    if (IsConfigLocked() || num_threads_ == t) return;
+    num_threads_ = t;
+    ResetRunTelemetryForConfigChange();
+    PreloadActiveModelAsync();
   }
 
   void OnMainClick(int hit) {
@@ -2433,25 +3521,25 @@ class OpenAsrWinApp {
         ShowLicensesMessageBox();
         break;
       case HIT_LANG_ZH:
-        if (!busy_.load() && !mic_running_.load()) selected_lang_ = AsrLang::kZh;
+        SelectLanguage(AsrLang::kZh);
         break;
       case HIT_LANG_EN:
-        if (!busy_.load() && !mic_running_.load()) selected_lang_ = AsrLang::kEn;
+        SelectLanguage(AsrLang::kEn);
         break;
       case HIT_MODE_STREAM:
-        if (!busy_.load() && !mic_running_.load()) selected_mode_ = AsrMode::kStreaming;
+        SelectMode(AsrMode::kStreaming);
         break;
       case HIT_MODE_OFFLINE:
-        if (!busy_.load() && !mic_running_.load()) selected_mode_ = AsrMode::kOffline;
+        SelectMode(AsrMode::kOffline);
         break;
       case HIT_THREAD_1:
-        if (!busy_.load() && !mic_running_.load()) num_threads_ = 1;
+        SelectThreads(1);
         break;
       case HIT_THREAD_2:
-        if (!busy_.load() && !mic_running_.load()) num_threads_ = 2;
+        SelectThreads(2);
         break;
       case HIT_THREAD_4:
-        if (!busy_.load() && !mic_running_.load()) num_threads_ = 4;
+        SelectThreads(4);
         break;
       case HIT_LIVE_MIC:
         ToggleLiveMic();
@@ -2501,6 +3589,22 @@ class OpenAsrWinApp {
         EndPaint(hwnd, &ps);
         return 0;
       }
+      case WM_MOUSEMOVE: {
+        int x = static_cast<short>(LOWORD(lp));
+        int y = static_cast<short>(HIWORD(lp));
+        int hit = HitTestList(self->modal_hits_, x, y);
+        if (hit != self->hover_modal_) {
+          self->hover_modal_ = hit;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && self->hover_modal_ != MHIT_NONE) {
+          SetCursor(LoadCursor(nullptr, IDC_HAND));
+          return TRUE;
+        }
+        break;
       case WM_LBUTTONDOWN: {
         int x = static_cast<short>(LOWORD(lp));
         int y = static_cast<short>(HIWORD(lp));
@@ -2530,6 +3634,7 @@ class OpenAsrWinApp {
       case WM_DESTROY:
         EnableWindow(self->hwnd_main_, TRUE);
         self->hwnd_modal_ = nullptr;
+        self->hover_modal_ = MHIT_NONE;
         InvalidateRect(self->hwnd_main_, nullptr, FALSE);
         SetForegroundWindow(self->hwnd_main_);
         return 0;
@@ -2548,7 +3653,10 @@ class OpenAsrWinApp {
     ofn.nMaxFile = 2047;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&ofn)) {
-      ImportZipForLang(lang, WideToUtf8(fbuf), &modal_feedback_);
+      bool ok = ImportZipForLang(lang, WideToUtf8(fbuf), &modal_feedback_);
+      if (ok && lang == selected_lang_) {
+        PreloadActiveModelAsync();
+      }
       InvalidateRect(modal_hwnd, nullptr, FALSE);
       InvalidateRect(hwnd_main_, nullptr, FALSE);
     }
@@ -2564,7 +3672,10 @@ class OpenAsrWinApp {
     if (pidl) {
       wchar_t pbuf[2048] = {0};
       if (SHGetPathFromIDListW(pidl, pbuf)) {
-        ImportFolderForLang(lang, WideToUtf8(pbuf), &modal_feedback_);
+        bool ok = ImportFolderForLang(lang, WideToUtf8(pbuf), &modal_feedback_);
+        if (ok && lang == selected_lang_) {
+          PreloadActiveModelAsync();
+        }
       }
       CoTaskMemFree(pidl);
       InvalidateRect(modal_hwnd, nullptr, FALSE);
@@ -2604,7 +3715,10 @@ class OpenAsrWinApp {
         modal_feedback_ = "Downloading via WinHTTP from huggingface.co/voxnexusai ...";
         InvalidateRect(modal_hwnd, nullptr, FALSE);
         UpdateWindow(modal_hwnd);
-        DownloadWithHfToken(lang, hf_token_input_, &modal_feedback_);
+        bool ok = DownloadWithHfToken(lang, hf_token_input_, &modal_feedback_);
+        if (ok && lang == selected_lang_) {
+          PreloadActiveModelAsync();
+        }
         InvalidateRect(hwnd_main_, nullptr, FALSE);
         break;
       }
@@ -2614,10 +3728,19 @@ class OpenAsrWinApp {
       case MHIT_DIR_EN:
         PickModelFolderModal(modal_hwnd, AsrLang::kEn);
         break;
+      case MHIT_OPEN_DROP: {
+        MkdirRecursiveUtf8(model_root_);
+        ShellExecuteW(modal_hwnd, L"open", Utf8ToWide(model_root_).c_str(),
+                      nullptr, nullptr, SW_SHOWNORMAL);
+        modal_feedback_ = "Opened local drop folder: " + model_root_;
+        break;
+      }
       case MHIT_RESCAN:
-        EnsureCompanionLegalFiles(AsrLang::kZh);
-        EnsureCompanionLegalFiles(AsrLang::kEn);
-        modal_feedback_ = "Rescanned " + model_root_ + "\\{zh,en}.";
+        ScanLocalDropFolders(&modal_feedback_);
+        InvalidateRect(hwnd_main_, nullptr, FALSE);
+        break;
+      case MHIT_CLEAR_MODELS:
+        ClearInstalledModels(&modal_feedback_);
         InvalidateRect(hwnd_main_, nullptr, FALSE);
         break;
       default:
@@ -2653,16 +3776,28 @@ class OpenAsrWinApp {
   std::string loaded_dir_;
   std::string vad_path_;
   double last_cold_load_ms_ = 0.0;
+  bool mnn_pool_warmed_ = false;
 
+  std::atomic<bool> mem_metric_calibrated_{false};
+  std::atomic<bool> use_private_usage_{true};
+  std::atomic<bool> engine_loaded_{false};
+  std::atomic<double> ui_shell_mb_{0.0};
   std::atomic<bool> busy_{false};
   std::atomic<bool> mic_running_{false};
+  std::atomic<bool> shutting_down_{false};
   HWAVEIN hwave_in_ = nullptr;
   HANDLE mic_event_ = nullptr;
   std::thread mic_thread_;
 
   TelemetrySnapshot telemetry_;
+  uint64_t prev_host_busy_ticks_ = 0;
+  uint64_t prev_host_total_ticks_ = 0;
+  uint64_t prev_monotonic_ns_ = 0;
+  uint64_t prev_proc_cpu_ns_ = 0;
+  double latest_sys_cpu_other_pct_ = 0.0;
+
   std::string current_transcript_;
-  std::string tx_source_tag_ = "Idle \xC2\xB7 Ready";
+  std::string tx_source_tag_ = "Idle";
   std::string footer_status_ = "Ready for 100% local on-device speech recognition";
 
   std::string hf_token_input_;
@@ -2672,6 +3807,7 @@ class OpenAsrWinApp {
   std::vector<HitTarget> main_hits_;
   std::vector<HitTarget> modal_hits_;
   int hover_main_ = HIT_NONE;
+  int hover_modal_ = MHIT_NONE;
 };
 
 CliOptions ParseCommandLineWide() {

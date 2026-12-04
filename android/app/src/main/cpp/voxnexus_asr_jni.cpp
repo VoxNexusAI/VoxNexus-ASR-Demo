@@ -14,11 +14,13 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -34,12 +36,282 @@
 
 namespace {
 
-static double NowMs() {
+static constexpr int kSysCpuIsolated = 0;
+static constexpr int kSysCpuProcStat = 1;
+static constexpr int kSysCpuCpuFreq = 2;
+
+static uint64_t MonotonicNs() {
     struct timespec ts {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<double>(ts.tv_sec) * 1000.0 +
-           static_cast<double>(ts.tv_nsec) * 1e-6;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
 }
+
+static uint64_t ProcessCpuTimeNs() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) {
+        return 0ULL;
+    }
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static double NowMs() {
+    return static_cast<double>(MonotonicNs()) * 1e-6;
+}
+
+static int GetLogicalCores() {
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    if (n <= 0) {
+        n = sysconf(_SC_NPROCESSORS_ONLN);
+    }
+    return (n > 0) ? static_cast<int>(n) : 1;
+}
+
+static double ReadProcessRssMbFast() {
+    static long s_page_size = 0;
+    if (s_page_size <= 0) {
+        long ps = sysconf(_SC_PAGESIZE);
+        s_page_size = (ps > 0) ? ps : 4096L;
+    }
+    FILE *fp = fopen("/proc/self/statm", "rb");
+    if (fp) {
+        char buf[128];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+        fclose(fp);
+        if (n > 0) {
+            buf[n] = '\0';
+            unsigned long long total_pages = 0ULL;
+            unsigned long long resident_pages = 0ULL;
+            if (sscanf(buf, "%llu %llu", &total_pages, &resident_pages) == 2 && resident_pages > 0ULL) {
+                return (static_cast<double>(resident_pages) * static_cast<double>(s_page_size)) /
+                       (1024.0 * 1024.0);
+            }
+        }
+    }
+
+    FILE *sfp = fopen("/proc/self/status", "rb");
+    if (sfp) {
+        char line[256];
+        while (fgets(line, sizeof(line), sfp)) {
+            if (strncmp(line, "VmRSS:", 6) == 0) {
+                unsigned long long kb = 0ULL;
+                if (sscanf(line + 6, "%llu", &kb) == 1) {
+                    fclose(sfp);
+                    return static_cast<double>(kb) / 1024.0;
+                }
+                break;
+            }
+        }
+        fclose(sfp);
+    }
+    return 0.0;
+}
+
+static bool ReadSmallLongFromFile(const char *path, int64_t *out_val) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    char buf[64];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    if (n == 0) return false;
+    buf[n] = '\0';
+    char *end_ptr = nullptr;
+    long long v = strtoll(buf, &end_ptr, 10);
+    if (end_ptr == buf) return false;
+    *out_val = static_cast<int64_t>(v);
+    return true;
+}
+
+static bool ReadProcStatCpuTicks(uint64_t *out_busy, uint64_t *out_total) {
+    FILE *fp = fopen("/proc/stat", "rb");
+    if (!fp) return false;
+    char line[512];
+    bool ok = false;
+    if (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "cpu ", 4) == 0) {
+            unsigned long long user = 0, nice = 0, sys = 0, idle = 0;
+            unsigned long long iowait = 0, irq = 0, softirq = 0, steal = 0;
+            int fields = sscanf(line + 4, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                                &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
+            if (fields >= 4) {
+                uint64_t busy = user + nice + sys + irq + softirq + steal;
+                uint64_t total = busy + idle + iowait;
+                if (total > 0ULL) {
+                    *out_busy = busy;
+                    *out_total = total;
+                    ok = true;
+                }
+            }
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+static bool ReadCpuFreqWeightedPercent(double *out_pct) {
+    static std::mutex s_freq_mu;
+    static std::vector<int64_t> s_cached_max_khz;
+
+    const int n_cores = GetLogicalCores();
+    std::lock_guard<std::mutex> lock(s_freq_mu);
+    if (static_cast<int>(s_cached_max_khz.size()) != n_cores) {
+        s_cached_max_khz.assign(n_cores, 0);
+        for (int i = 0; i < n_cores; ++i) {
+            char max_path[128];
+            snprintf(max_path, sizeof(max_path),
+                     "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+            int64_t max_khz = 0;
+            if (!ReadSmallLongFromFile(max_path, &max_khz) || max_khz <= 0) {
+                snprintf(max_path, sizeof(max_path),
+                         "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+                ReadSmallLongFromFile(max_path, &max_khz);
+            }
+            if (max_khz > 0) {
+                s_cached_max_khz[i] = max_khz;
+            }
+        }
+    }
+
+    int readable_cores = 0;
+    double sum_cur_khz = 0.0;
+    double sum_max_khz = 0.0;
+    for (int i = 0; i < n_cores; ++i) {
+        int64_t max_khz = s_cached_max_khz[i];
+        if (max_khz <= 0) continue;
+
+        char online_path[128];
+        snprintf(online_path, sizeof(online_path),
+                 "/sys/devices/system/cpu/cpu%d/online", i);
+        int64_t online_flag = 1;
+        if (ReadSmallLongFromFile(online_path, &online_flag) && online_flag == 0) {
+            readable_cores++;
+            sum_max_khz += static_cast<double>(max_khz);
+            continue;
+        }
+
+        char cur_path[128];
+        snprintf(cur_path, sizeof(cur_path),
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", i);
+        int64_t cur_khz = 0;
+        if (!ReadSmallLongFromFile(cur_path, &cur_khz) || cur_khz < 0) {
+            snprintf(cur_path, sizeof(cur_path),
+                     "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_cur_freq", i);
+            if (!ReadSmallLongFromFile(cur_path, &cur_khz) || cur_khz < 0) {
+                continue;
+            }
+        }
+        readable_cores++;
+        sum_cur_khz += static_cast<double>(std::min(cur_khz, max_khz));
+        sum_max_khz += static_cast<double>(max_khz);
+    }
+
+    if (readable_cores > 0 && sum_max_khz > 0.0) {
+        double pct = (sum_cur_khz * 100.0) / sum_max_khz;
+        *out_pct = std::max(0.0, std::min(100.0, pct));
+        return true;
+    }
+    return false;
+}
+
+struct InferencePerfTracker {
+    double n_cores = 1.0;
+    uint64_t start_wall_ns = 0ULL;
+    uint64_t start_proc_ns = 0ULL;
+    uint64_t win_wall_ns = 0ULL;
+    uint64_t win_proc_ns = 0ULL;
+    double cpu_peak_pct = 0.0;
+    double mem_sum_mb = 0.0;
+    int mem_count = 0;
+    double mem_peak_mb = 0.0;
+
+    void Reset(double initial_asr_mem_mb) {
+        n_cores = static_cast<double>(std::max(1, GetLogicalCores()));
+        uint64_t w0 = MonotonicNs();
+        uint64_t p0 = ProcessCpuTimeNs();
+        start_wall_ns = w0;
+        start_proc_ns = p0;
+        win_wall_ns = w0;
+        win_proc_ns = p0;
+        cpu_peak_pct = 0.0;
+        mem_sum_mb = initial_asr_mem_mb;
+        mem_count = 1;
+        mem_peak_mb = initial_asr_mem_mb;
+    }
+
+    bool SampleIfDue(double cur_asr_mem_mb, uint64_t min_window_ns, double *out_win_pct = nullptr) {
+        uint64_t now_w = MonotonicNs();
+        if (now_w <= win_wall_ns || (now_w - win_wall_ns) < min_window_ns) {
+            return false;
+        }
+        uint64_t now_p = ProcessCpuTimeNs();
+        double dt_w = static_cast<double>(now_w - win_wall_ns);
+        double dt_p = static_cast<double>((now_p >= win_proc_ns) ? (now_p - win_proc_ns) : 0ULL);
+        double win_pct = std::max(0.0, std::min(100.0, (dt_p / (dt_w * n_cores)) * 100.0));
+        if (win_pct > cpu_peak_pct) {
+            cpu_peak_pct = win_pct;
+        }
+        if (out_win_pct) {
+            *out_win_pct = win_pct;
+        }
+        mem_sum_mb += cur_asr_mem_mb;
+        mem_count += 1;
+        if (cur_asr_mem_mb > mem_peak_mb) {
+            mem_peak_mb = cur_asr_mem_mb;
+        }
+        win_wall_ns = now_w;
+        win_proc_ns = now_p;
+        return true;
+    }
+
+    double CurrentFullAvgCpuPct() const {
+        uint64_t now_w = MonotonicNs();
+        if (now_w <= start_wall_ns) return 0.0;
+        uint64_t now_p = ProcessCpuTimeNs();
+        double dt_w = static_cast<double>(now_w - start_wall_ns);
+        double dt_p = static_cast<double>((now_p >= start_proc_ns) ? (now_p - start_proc_ns) : 0ULL);
+        return std::max(0.0, std::min(100.0, (dt_p / (dt_w * n_cores)) * 100.0));
+    }
+
+    double CurrentAvgMemMb() const {
+        return mem_sum_mb / static_cast<double>(std::max(1, mem_count));
+    }
+
+    void Finalize(double final_asr_mem_mb,
+                  double *out_cpu_avg,
+                  double *out_cpu_peak,
+                  double *out_mem_avg,
+                  double *out_mem_peak) {
+        uint64_t end_w = MonotonicNs();
+        uint64_t end_p = ProcessCpuTimeNs();
+        if (end_w > win_wall_ns && (end_w - win_wall_ns) >= 2000000ULL) {
+            double dt_w = static_cast<double>(end_w - win_wall_ns);
+            double dt_p = static_cast<double>((end_p >= win_proc_ns) ? (end_p - win_proc_ns) : 0ULL);
+            double win_pct = std::max(0.0, std::min(100.0, (dt_p / (dt_w * n_cores)) * 100.0));
+            if (win_pct > cpu_peak_pct) {
+                cpu_peak_pct = win_pct;
+            }
+        }
+        mem_sum_mb += final_asr_mem_mb;
+        mem_count += 1;
+        if (final_asr_mem_mb > mem_peak_mb) {
+            mem_peak_mb = final_asr_mem_mb;
+        }
+
+        uint64_t total_dt_w_ns = (end_w > start_wall_ns) ? (end_w - start_wall_ns) : 1ULL;
+        double total_dt_w = static_cast<double>(total_dt_w_ns);
+        double total_dt_p = static_cast<double>((end_p >= start_proc_ns) ? (end_p - start_proc_ns) : 0ULL);
+        double avg_cpu = std::max(0.0, std::min(100.0, (total_dt_p / (total_dt_w * n_cores)) * 100.0));
+        double peak_cpu = std::max(cpu_peak_pct, avg_cpu);
+        double avg_mem = mem_sum_mb / static_cast<double>(std::max(1, mem_count));
+        double peak_mem = std::max(mem_peak_mb, avg_mem);
+
+        *out_cpu_avg = avg_cpu;
+        *out_cpu_peak = peak_cpu;
+        *out_mem_avg = avg_mem;
+        *out_mem_peak = peak_mem;
+    }
+};
 
 static std::string JStringToStd(JNIEnv *env, jstring jstr) {
     if (!jstr) return "";
@@ -113,8 +385,10 @@ static bool ReadWavMono16k(const std::string &path, std::vector<float> *out_samp
         if (fread(&chunk_sz, 4, 1, fp) != 1) break;
 
         if (memcmp(chunk_id, "fmt ", 4) == 0) {
-            uint8_t fmt_buf[16];
-            if (chunk_sz < 16 || fread(fmt_buf, 1, 16, fp) != 16) {
+            uint8_t fmt_buf[40];
+            memset(fmt_buf, 0, sizeof(fmt_buf));
+            size_t to_read = std::min<size_t>(chunk_sz, sizeof(fmt_buf));
+            if (chunk_sz < 16 || fread(fmt_buf, 1, to_read, fp) != to_read) {
                 fclose(fp);
                 return false;
             }
@@ -122,8 +396,11 @@ static bool ReadWavMono16k(const std::string &path, std::vector<float> *out_samp
             memcpy(&channels, fmt_buf + 2, 2);
             memcpy(&sample_rate, fmt_buf + 4, 4);
             memcpy(&bits_per_sample, fmt_buf + 14, 2);
-            if (chunk_sz > 16) {
-                fseek(fp, static_cast<long>(chunk_sz - 16), SEEK_CUR);
+            if (audio_fmt == 0xFFFEu && to_read >= 26) {
+                memcpy(&audio_fmt, fmt_buf + 24, 2);
+            }
+            if (chunk_sz > to_read) {
+                fseek(fp, static_cast<long>(chunk_sz - to_read), SEEK_CUR);
             }
         } else if (memcmp(chunk_id, "data", 4) == 0) {
             if (channels == 0 || sample_rate == 0) {
@@ -132,10 +409,9 @@ static bool ReadWavMono16k(const std::string &path, std::vector<float> *out_samp
             }
             if (audio_fmt == 1 && bits_per_sample == 16) {
                 size_t total_i16 = chunk_sz / sizeof(int16_t);
-                size_t frames = total_i16 / channels;
                 std::vector<int16_t> raw(total_i16);
                 size_t got = fread(raw.data(), sizeof(int16_t), total_i16, fp);
-                frames = got / channels;
+                size_t frames = got / channels;
                 mono.resize(frames);
                 const float inv = 1.0f / 32768.0f;
                 if (channels == 1) {
@@ -151,12 +427,42 @@ static bool ReadWavMono16k(const std::string &path, std::vector<float> *out_samp
                         mono[i] = acc / static_cast<float>(channels);
                     }
                 }
+            } else if (audio_fmt == 1 && bits_per_sample == 24) {
+                size_t bytes_per_frame = 3u * channels;
+                size_t max_frames = chunk_sz / bytes_per_frame;
+                std::vector<uint8_t> raw(max_frames * bytes_per_frame);
+                size_t got_bytes = fread(raw.data(), 1, raw.size(), fp);
+                size_t frames = got_bytes / bytes_per_frame;
+                mono.resize(frames);
+                const float inv24 = 1.0f / 8388608.0f;
+                for (size_t i = 0; i < frames; ++i) {
+                    float acc = 0.0f;
+                    for (uint16_t c = 0; c < channels; ++c) {
+                        const uint8_t *p = &raw[(i * channels + c) * 3u];
+                        int32_t s = static_cast<int32_t>(p[0]) |
+                                    (static_cast<int32_t>(p[1]) << 8) |
+                                    (static_cast<int32_t>(static_cast<int8_t>(p[2])) << 16);
+                        acc += static_cast<float>(s) * inv24;
+                    }
+                    mono[i] = acc / static_cast<float>(channels);
+                }
+            } else if (audio_fmt == 1 && bits_per_sample == 8) {
+                std::vector<uint8_t> raw(chunk_sz);
+                size_t got = fread(raw.data(), 1, chunk_sz, fp);
+                size_t frames = got / channels;
+                mono.resize(frames);
+                for (size_t i = 0; i < frames; ++i) {
+                    float acc = 0.0f;
+                    for (uint16_t c = 0; c < channels; ++c) {
+                        acc += (static_cast<int>(raw[i * channels + c]) - 128) / 128.0f;
+                    }
+                    mono[i] = acc / static_cast<float>(channels);
+                }
             } else if (audio_fmt == 3 && bits_per_sample == 32) {
                 size_t total_f32 = chunk_sz / sizeof(float);
-                size_t frames = total_f32 / channels;
                 std::vector<float> raw(total_f32);
                 size_t got = fread(raw.data(), sizeof(float), total_f32, fp);
-                frames = got / channels;
+                size_t frames = got / channels;
                 mono.resize(frames);
                 for (size_t i = 0; i < frames; ++i) {
                     float acc = 0.0f;
@@ -204,14 +510,19 @@ struct VoxNexusAsrContext {
     std::string model_dir;
     std::string vad_path;
     int num_threads = 2;
+    bool is_cjk = false;
     double cold_load_ms = 0.0;
+
+    // Isolated ASR memory baseline anchored before run / after load
+    double base_asr_mem_mb = 0.0;
+    double base_rss_mb = 0.0;
 
     const SherpaMnnOnlineRecognizer *online_rec = nullptr;
     const SherpaMnnOfflineRecognizer *offline_rec = nullptr;
     const SherpaMnnVoiceActivityDetector *stream_vad = nullptr;
     const SherpaMnnOnlineStream *live_stream = nullptr;
 
-    // Live streaming session state
+    // Live / File streaming session state
     std::string finalized_text;
     std::string partial_text;
     double stream_compute_ms = 0.0;
@@ -219,7 +530,12 @@ struct VoxNexusAsrContext {
     double first_token_latency_ms = -1.0;
     double speech_onset_wall_ms = -1.0;
     bool got_first_token = false;
+    bool stream_has_speech_since_reset = false;
     int endpoint_count = 0;
+
+    bool stream_is_realtime_mic = true;
+    InferencePerfTracker stream_perf;
+    double stream_cpu_current_pct = 0.0;
 
     ~VoxNexusAsrContext() {
         if (live_stream) {
@@ -240,14 +556,20 @@ struct VoxNexusAsrContext {
         }
     }
 
+    double CurrentAsrMemMbLocked() const {
+        double cur_rss = ReadProcessRssMbFast();
+        double delta = (base_rss_mb > 0.0 && cur_rss > base_rss_mb) ? (cur_rss - base_rss_mb) : 0.0;
+        return std::max(0.0, base_asr_mem_mb + delta);
+    }
+
     const SherpaMnnVoiceActivityDetector *CreateVadInstance() const {
         if (vad_path.empty()) return nullptr;
         SherpaMnnVadModelConfig vad_cfg;
         memset(&vad_cfg, 0, sizeof(vad_cfg));
         vad_cfg.silero_vad.model = vad_path.c_str();
         vad_cfg.silero_vad.threshold = 0.50f;
-        vad_cfg.silero_vad.min_silence_duration = 0.35f;
-        vad_cfg.silero_vad.min_speech_duration = 0.20f;
+        vad_cfg.silero_vad.min_silence_duration = 0.25f;
+        vad_cfg.silero_vad.min_speech_duration = 0.15f;
         vad_cfg.silero_vad.window_size = 512;
         vad_cfg.silero_vad.max_speech_duration = 20.0f;
         vad_cfg.sample_rate = 16000;
@@ -257,17 +579,23 @@ struct VoxNexusAsrContext {
         return SherpaMnnCreateVoiceActivityDetector(&vad_cfg, 60.0f);
     }
 
-    std::string DecodeWholeSegmentLocked(const float *samples, int32_t n) {
+    std::string DecodeWholeSegmentLocked(const float *samples, int32_t n, InferencePerfTracker *perf) {
         if (n <= 0 || !samples) return "";
         if (online_rec) {
             const SherpaMnnOnlineStream *s = SherpaMnnCreateOnlineStream(online_rec);
             if (!s) return "";
             SherpaMnnOnlineStreamAcceptWaveform(s, 16000, samples, n);
-            std::vector<float> tail_zeros(24000, 0.0f);  // 1.5s tail flush matching official C48 model card
+            std::vector<float> tail_zeros(24000, 0.0f);  // 1.5s tail flush matching official model card
             SherpaMnnOnlineStreamAcceptWaveform(s, 16000, tail_zeros.data(), static_cast<int32_t>(tail_zeros.size()));
+            if (perf) {
+                perf->SampleIfDue(CurrentAsrMemMbLocked(), 2000000ULL);
+            }
             SherpaMnnOnlineStreamInputFinished(s);
             while (SherpaMnnIsOnlineStreamReady(online_rec, s)) {
                 SherpaMnnDecodeOnlineStream(online_rec, s);
+                if (perf) {
+                    perf->SampleIfDue(CurrentAsrMemMbLocked(), 5000000ULL);
+                }
             }
             const SherpaMnnOnlineRecognizerResult *res = SherpaMnnGetOnlineStreamResult(online_rec, s);
             std::string txt = res ? TrimText(res->text) : "";
@@ -279,7 +607,13 @@ struct VoxNexusAsrContext {
             const SherpaMnnOfflineStream *s = SherpaMnnCreateOfflineStream(offline_rec);
             if (!s) return "";
             SherpaMnnAcceptWaveformOffline(s, 16000, samples, n);
+            if (perf) {
+                perf->SampleIfDue(CurrentAsrMemMbLocked(), 2000000ULL);
+            }
             SherpaMnnDecodeOfflineStream(offline_rec, s);
+            if (perf) {
+                perf->SampleIfDue(CurrentAsrMemMbLocked(), 5000000ULL);
+            }
             const SherpaMnnOfflineRecognizerResult *res = SherpaMnnGetOfflineStreamResult(s);
             std::string txt = res ? TrimText(res->text) : "";
             if (res) SherpaMnnDestroyOfflineRecognizerResult(res);
@@ -292,15 +626,40 @@ struct VoxNexusAsrContext {
     std::string BuildCombinedTranscript() const {
         if (finalized_text.empty()) return partial_text;
         if (partial_text.empty()) return finalized_text;
-        return finalized_text + " " + partial_text;
+        return is_cjk ? (finalized_text + partial_text) : (finalized_text + " " + partial_text);
     }
 
     void AppendFinalizedUtterance(const std::string &utt) {
         if (utt.empty()) return;
-        if (!finalized_text.empty()) {
+        if (!finalized_text.empty() && !is_cjk) {
             finalized_text += " ";
         }
         finalized_text += utt;
+    }
+
+    void ResetStreamStateLocked(bool realtime_mic) {
+        if (live_stream) {
+            SherpaMnnDestroyOnlineStream(live_stream);
+            live_stream = nullptr;
+        }
+        if (online_rec) {
+            live_stream = SherpaMnnCreateOnlineStream(online_rec);
+        }
+        if (stream_vad) {
+            SherpaMnnVoiceActivityDetectorReset(stream_vad);
+        }
+        finalized_text.clear();
+        partial_text.clear();
+        stream_compute_ms = 0.0;
+        stream_audio_ms = 0.0;
+        first_token_latency_ms = -1.0;
+        speech_onset_wall_ms = -1.0;
+        got_first_token = false;
+        stream_has_speech_since_reset = false;
+        endpoint_count = 0;
+        stream_is_realtime_mic = realtime_mic;
+        stream_cpu_current_pct = 0.0;
+        stream_perf.Reset(CurrentAsrMemMbLocked());
     }
 };
 
@@ -327,6 +686,39 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeCreateEngine(
     std::string joi = model_dir + "/joiner.mnn";
     std::string tok = model_dir + "/tokens.txt";
 
+    double rss_before = ReadProcessRssMbFast();
+
+    // MNN 3.6.2 MNN::ThreadPool::init(numThreads) is a once-per-process singleton capped to the
+    // first session's num_threads (>1). Pre-warm to max(threads, 4) after UI baseline is recorded
+    // so interactive 2T -> 4T -> 1T switching scales cleanly within a single PID.
+    static std::mutex g_mnn_pool_mu;
+    static bool g_mnn_pool_warmed = false;
+    {
+        std::lock_guard<std::mutex> pool_lock(g_mnn_pool_mu);
+        if (!g_mnn_pool_warmed && !vad_path.empty()) {
+            SherpaMnnVadModelConfig warm_cfg;
+            memset(&warm_cfg, 0, sizeof(warm_cfg));
+            warm_cfg.silero_vad.model = vad_path.c_str();
+            warm_cfg.silero_vad.threshold = 0.50f;
+            warm_cfg.silero_vad.min_silence_duration = 0.25f;
+            warm_cfg.silero_vad.min_speech_duration = 0.15f;
+            warm_cfg.silero_vad.window_size = 512;
+            warm_cfg.silero_vad.max_speech_duration = 20.0f;
+            warm_cfg.sample_rate = 16000;
+            warm_cfg.num_threads = std::max(threads, 4);
+            warm_cfg.provider = "cpu";
+            warm_cfg.debug = 0;
+            const SherpaMnnVoiceActivityDetector *warm_vad =
+                    SherpaMnnCreateVoiceActivityDetector(&warm_cfg, 1.0f);
+            if (warm_vad) {
+                SherpaMnnDestroyVoiceActivityDetector(warm_vad);
+                g_mnn_pool_warmed = true;
+                LOGI("Pre-warmed MNN::ThreadPool singleton capacity to %d threads",
+                     warm_cfg.num_threads);
+            }
+        }
+    }
+
     auto *ctx = new VoxNexusAsrContext();
     ctx->model_dir = model_dir;
     ctx->vad_path = vad_path;
@@ -335,6 +727,7 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeCreateEngine(
     double t0 = NowMs();
 
     const float blank_penalty = InferDefaultBlankPenalty(tok);
+    ctx->is_cjk = (blank_penalty > 0.0f);
 
     SherpaMnnOnlineRecognizerConfig online_cfg;
     memset(&online_cfg, 0, sizeof(online_cfg));
@@ -346,6 +739,7 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeCreateEngine(
     online_cfg.model_config.tokens = tok.c_str();
     online_cfg.model_config.num_threads = threads;
     online_cfg.model_config.provider = "cpu";
+    online_cfg.model_config.model_type = "zipformer2";
     online_cfg.model_config.debug = 0;
     online_cfg.decoding_method = "modified_beam_search";
     online_cfg.max_active_paths = 4;
@@ -389,8 +783,12 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeCreateEngine(
         }
     }
 
-    LOGI("Loaded VoxNexus-sherpa-mnn engine in %.2f ms (threads=%d, vad=%s)",
-         ctx->cold_load_ms, threads, ctx->stream_vad ? "enabled" : "disabled");
+    double rss_after = ReadProcessRssMbFast();
+    ctx->base_rss_mb = rss_after;
+    ctx->base_asr_mem_mb = std::max(0.0, rss_after - rss_before);
+
+    LOGI("Loaded VoxNexus-sherpa-mnn engine in %.2f ms (threads=%d, vad=%s, rss_delta=%.1f MB)",
+         ctx->cold_load_ms, threads, ctx->stream_vad ? "enabled" : "disabled", ctx->base_asr_mem_mb);
     return static_cast<jlong>(reinterpret_cast<uintptr_t>(ctx));
 }
 
@@ -403,6 +801,20 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeGetLastLoadMs(
     if (!ctx) return 0.0;
     std::lock_guard<std::mutex> lock(ctx->mu);
     return ctx->cold_load_ms;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeSetMemoryBaseline(
+        JNIEnv * /*env*/,
+        jclass /*cls*/,
+        jlong handle,
+        jdouble baseAsrMemMb,
+        jdouble baseRssMb) {
+    VoxNexusAsrContext *ctx = FromHandle(handle);
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    ctx->base_asr_mem_mb = std::max(0.0, static_cast<double>(baseAsrMemMb));
+    ctx->base_rss_mb = (baseRssMb > 0.0) ? static_cast<double>(baseRssMb) : ReadProcessRssMbFast();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -423,24 +835,19 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeStartStream(
     VoxNexusAsrContext *ctx = FromHandle(handle);
     if (!ctx) return;
     std::lock_guard<std::mutex> lock(ctx->mu);
-    if (ctx->live_stream) {
-        SherpaMnnDestroyOnlineStream(ctx->live_stream);
-        ctx->live_stream = nullptr;
-    }
-    if (ctx->online_rec) {
-        ctx->live_stream = SherpaMnnCreateOnlineStream(ctx->online_rec);
-    }
-    if (ctx->stream_vad) {
-        SherpaMnnVoiceActivityDetectorReset(ctx->stream_vad);
-    }
-    ctx->finalized_text.clear();
-    ctx->partial_text.clear();
-    ctx->stream_compute_ms = 0.0;
-    ctx->stream_audio_ms = 0.0;
-    ctx->first_token_latency_ms = -1.0;
-    ctx->speech_onset_wall_ms = -1.0;
-    ctx->got_first_token = false;
-    ctx->endpoint_count = 0;
+    ctx->ResetStreamStateLocked(true);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeStartStreamMode(
+        JNIEnv * /*env*/,
+        jclass /*cls*/,
+        jlong handle,
+        jboolean realtimeMic) {
+    VoxNexusAsrContext *ctx = FromHandle(handle);
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->mu);
+    ctx->ResetStreamStateLocked(realtimeMic != JNI_FALSE);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -492,10 +899,22 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeAcceptStreamChunk(
         ctx->speech_onset_wall_ms = t0;
     }
 
+    if (vad_detected || vad_endpoint_triggered) {
+        ctx->stream_has_speech_since_reset = true;
+    }
+
+    const uint64_t win_ns = ctx->stream_is_realtime_mic ? 40000000ULL : 5000000ULL;
+
     if (ctx->online_rec && ctx->live_stream) {
         SherpaMnnOnlineStreamAcceptWaveform(ctx->live_stream, 16000, samples.data(), n);
         while (SherpaMnnIsOnlineStreamReady(ctx->online_rec, ctx->live_stream)) {
             SherpaMnnDecodeOnlineStream(ctx->online_rec, ctx->live_stream);
+            if (!ctx->stream_is_realtime_mic) {
+                double win_pct = 0.0;
+                if (ctx->stream_perf.SampleIfDue(ctx->CurrentAsrMemMbLocked(), win_ns, &win_pct)) {
+                    ctx->stream_cpu_current_pct = win_pct;
+                }
+            }
         }
         const SherpaMnnOnlineRecognizerResult *res =
                 SherpaMnnGetOnlineStreamResult(ctx->online_rec, ctx->live_stream);
@@ -504,18 +923,48 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeAcceptStreamChunk(
 
         if (!cur.empty() && !ctx->got_first_token) {
             ctx->got_first_token = true;
-            double chunk_done = NowMs();
-            // Pure engine first-token compute latency (plus step latency)
-            ctx->first_token_latency_ms = ctx->stream_compute_ms + (chunk_done - t0);
+            ctx->first_token_latency_ms = ctx->stream_compute_ms + (NowMs() - t0);
         }
         ctx->partial_text = cur;
 
         bool rec_endpoint = SherpaMnnOnlineStreamIsEndpoint(ctx->online_rec, ctx->live_stream) != 0;
-        if ((rec_endpoint || vad_endpoint_triggered) && !ctx->partial_text.empty()) {
-            ctx->AppendFinalizedUtterance(ctx->partial_text);
-            ctx->partial_text.clear();
-            SherpaMnnOnlineStreamReset(ctx->online_rec, ctx->live_stream);
-            ctx->endpoint_count += 1;
+        if (vad_endpoint_triggered && (!ctx->partial_text.empty() ||
+                                       SherpaMnnIsOnlineStreamReady(ctx->online_rec, ctx->live_stream) != 0 ||
+                                       ctx->stream_has_speech_since_reset)) {
+            static const std::vector<float> kEndpointTailZeros(9600, 0.0f);  // 0.60s right-context flush
+            SherpaMnnOnlineStreamAcceptWaveform(
+                    ctx->live_stream, 16000, kEndpointTailZeros.data(),
+                    static_cast<int32_t>(kEndpointTailZeros.size()));
+            while (SherpaMnnIsOnlineStreamReady(ctx->online_rec, ctx->live_stream)) {
+                SherpaMnnDecodeOnlineStream(ctx->online_rec, ctx->live_stream);
+                if (!ctx->stream_is_realtime_mic) {
+                    double win_pct = 0.0;
+                    if (ctx->stream_perf.SampleIfDue(ctx->CurrentAsrMemMbLocked(), win_ns, &win_pct)) {
+                        ctx->stream_cpu_current_pct = win_pct;
+                    }
+                }
+            }
+            const SherpaMnnOnlineRecognizerResult *ep_res =
+                    SherpaMnnGetOnlineStreamResult(ctx->online_rec, ctx->live_stream);
+            cur = ep_res ? TrimText(ep_res->text) : "";
+            if (ep_res) SherpaMnnDestroyOnlineRecognizerResult(ep_res);
+            if (!cur.empty() && !ctx->got_first_token) {
+                ctx->got_first_token = true;
+                ctx->first_token_latency_ms = ctx->stream_compute_ms + (NowMs() - t0);
+            }
+            ctx->partial_text = cur;
+        }
+
+        if (rec_endpoint || vad_endpoint_triggered) {
+            if (!ctx->partial_text.empty()) {
+                ctx->AppendFinalizedUtterance(ctx->partial_text);
+                ctx->partial_text.clear();
+                ctx->endpoint_count += 1;
+            }
+            if (!ctx->finalized_text.empty() || vad_endpoint_triggered) {
+                SherpaMnnOnlineStreamReset(ctx->online_rec, ctx->live_stream);
+                ctx->stream_has_speech_since_reset = false;
+            }
         }
     }
 
@@ -524,15 +973,36 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeAcceptStreamChunk(
     ctx->stream_audio_ms += static_cast<double>(n) * 1000.0 / 16000.0;
     double rtf = (ctx->stream_audio_ms > 0.0) ? (ctx->stream_compute_ms / ctx->stream_audio_ms) : 0.0;
 
-    if (jOutMetrics && env->GetArrayLength(jOutMetrics) >= 6) {
-        jdouble m[6];
-        m[0] = rtf;
-        m[1] = ctx->first_token_latency_ms;
-        m[2] = ctx->stream_compute_ms;
-        m[3] = ctx->stream_audio_ms;
-        m[4] = vad_detected ? 1.0 : 0.0;
-        m[5] = static_cast<double>(ctx->endpoint_count);
-        env->SetDoubleArrayRegion(jOutMetrics, 0, 6, m);
+    double win_pct = 0.0;
+    if (ctx->stream_perf.SampleIfDue(ctx->CurrentAsrMemMbLocked(), win_ns, &win_pct)) {
+        ctx->stream_cpu_current_pct = win_pct;
+    }
+    double avg_cpu = ctx->stream_perf.CurrentFullAvgCpuPct();
+    double peak_cpu = std::max(ctx->stream_perf.cpu_peak_pct, avg_cpu);
+    double avg_mem = ctx->stream_perf.CurrentAvgMemMb();
+    double peak_mem = std::max(ctx->stream_perf.mem_peak_mb, avg_mem);
+
+    if (jOutMetrics) {
+        jsize mlen = env->GetArrayLength(jOutMetrics);
+        if (mlen >= 6) {
+            jdouble m[11];
+            m[0] = rtf;
+            m[1] = ctx->first_token_latency_ms;
+            m[2] = ctx->stream_compute_ms;
+            m[3] = ctx->stream_audio_ms;
+            m[4] = vad_detected ? 1.0 : 0.0;
+            m[5] = static_cast<double>(ctx->endpoint_count);
+            if (mlen >= 11) {
+                m[6] = ctx->stream_cpu_current_pct;
+                m[7] = avg_cpu;
+                m[8] = peak_cpu;
+                m[9] = avg_mem;
+                m[10] = peak_mem;
+                env->SetDoubleArrayRegion(jOutMetrics, 0, 11, m);
+            } else {
+                env->SetDoubleArrayRegion(jOutMetrics, 0, 6, m);
+            }
+        }
     }
 
     std::string combined = ctx->BuildCombinedTranscript();
@@ -561,13 +1031,16 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeFinishStream(
         }
     }
 
+    const uint64_t win_ns = ctx->stream_is_realtime_mic ? 40000000ULL : 5000000ULL;
+
     if (ctx->online_rec && ctx->live_stream) {
-        std::vector<float> tail_zeros(24000, 0.0f);  // 1.5s tail flush matching official C48 model card
+        std::vector<float> tail_zeros(24000, 0.0f);  // 1.5s tail flush matching official model card
         SherpaMnnOnlineStreamAcceptWaveform(
                 ctx->live_stream, 16000, tail_zeros.data(), static_cast<int32_t>(tail_zeros.size()));
         SherpaMnnOnlineStreamInputFinished(ctx->live_stream);
         while (SherpaMnnIsOnlineStreamReady(ctx->online_rec, ctx->live_stream)) {
             SherpaMnnDecodeOnlineStream(ctx->online_rec, ctx->live_stream);
+            ctx->stream_perf.SampleIfDue(ctx->CurrentAsrMemMbLocked(), win_ns);
         }
         const SherpaMnnOnlineRecognizerResult *res =
                 SherpaMnnGetOnlineStreamResult(ctx->online_rec, ctx->live_stream);
@@ -584,23 +1057,41 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeFinishStream(
         }
         SherpaMnnDestroyOnlineStream(ctx->live_stream);
         ctx->live_stream = nullptr;
+        ctx->stream_has_speech_since_reset = false;
     }
 
     ctx->stream_compute_ms += (NowMs() - t0);
     double rtf = (ctx->stream_audio_ms > 0.0) ? (ctx->stream_compute_ms / ctx->stream_audio_ms) : 0.0;
 
-    if (jOutMetrics && env->GetArrayLength(jOutMetrics) >= 6) {
-        jdouble m[6];
-        m[0] = rtf;
-        m[1] = (ctx->first_token_latency_ms >= 0.0) ? ctx->first_token_latency_ms : ctx->stream_compute_ms;
-        m[2] = ctx->stream_compute_ms;
-        m[3] = ctx->stream_audio_ms;
-        m[4] = 0.0;
-        m[5] = static_cast<double>(ctx->endpoint_count);
-        env->SetDoubleArrayRegion(jOutMetrics, 0, 6, m);
-    }
+    double avg_cpu = 0.0, peak_cpu = 0.0, avg_mem = 0.0, peak_mem = 0.0;
+    ctx->stream_perf.Finalize(ctx->CurrentAsrMemMbLocked(), &avg_cpu, &peak_cpu, &avg_mem, &peak_mem);
 
     std::string combined = ctx->BuildCombinedTranscript();
+    int vad_segs = std::max(ctx->endpoint_count, combined.empty() ? 0 : 1);
+
+    if (jOutMetrics) {
+        jsize mlen = env->GetArrayLength(jOutMetrics);
+        if (mlen >= 6) {
+            jdouble m[11];
+            m[0] = rtf;
+            m[1] = (ctx->first_token_latency_ms >= 0.0) ? ctx->first_token_latency_ms : ctx->stream_compute_ms;
+            m[2] = ctx->stream_compute_ms;
+            m[3] = ctx->stream_audio_ms;
+            m[4] = 0.0;
+            m[5] = static_cast<double>(vad_segs);
+            if (mlen >= 11) {
+                m[6] = avg_cpu;
+                m[7] = avg_cpu;
+                m[8] = peak_cpu;
+                m[9] = avg_mem;
+                m[10] = peak_mem;
+                env->SetDoubleArrayRegion(jOutMetrics, 0, 11, m);
+            } else {
+                env->SetDoubleArrayRegion(jOutMetrics, 0, 6, m);
+            }
+        }
+    }
+
     return env->NewStringUTF(combined.c_str());
 }
 
@@ -624,6 +1115,9 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeTranscribeWaveFileOffline(
 
     std::lock_guard<std::mutex> lock(ctx->mu);
     double audio_ms = static_cast<double>(audio_16k.size()) * 1000.0 / 16000.0;
+
+    InferencePerfTracker perf;
+    perf.Reset(ctx->CurrentAsrMemMbLocked());
     double t0 = NowMs();
 
     struct SegBuf {
@@ -636,10 +1130,14 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeTranscribeWaveFileOffline(
     if (vad) {
         const size_t win = 512;
         size_t pos = 0;
+        size_t step_cnt = 0;
         while (pos < audio_16k.size()) {
             size_t chunk = std::min(win, audio_16k.size() - pos);
             SherpaMnnVoiceActivityDetectorAcceptWaveform(vad, audio_16k.data() + pos, static_cast<int32_t>(chunk));
             pos += chunk;
+            if ((++step_cnt & 7u) == 0u) {
+                perf.SampleIfDue(ctx->CurrentAsrMemMbLocked(), 5000000ULL);
+            }
             while (!SherpaMnnVoiceActivityDetectorEmpty(vad)) {
                 const SherpaMnnSpeechSegment *seg = SherpaMnnVoiceActivityDetectorFront(vad);
                 if (seg && seg->n > 0 && seg->samples) {
@@ -665,6 +1163,7 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeTranscribeWaveFileOffline(
             SherpaMnnVoiceActivityDetectorPop(vad);
         }
         SherpaMnnDestroyVoiceActivityDetector(vad);
+        perf.SampleIfDue(ctx->CurrentAsrMemMbLocked(), 2000000ULL);
     }
 
     int vad_seg_count = static_cast<int>(segments.size());
@@ -680,9 +1179,11 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeTranscribeWaveFileOffline(
     for (size_t i = 0; i < segments.size(); ++i) {
         speech_samples += static_cast<double>(segments[i].pcm.size());
         std::string txt = ctx->DecodeWholeSegmentLocked(
-                segments[i].pcm.data(), static_cast<int32_t>(segments[i].pcm.size()));
+                segments[i].pcm.data(), static_cast<int32_t>(segments[i].pcm.size()), &perf);
         if (!txt.empty()) {
-            if (joined_text.tellp() > 0) joined_text << " ";
+            if (joined_text.tellp() > 0 && !ctx->is_cjk) {
+                joined_text << " ";
+            }
             joined_text << txt;
         }
     }
@@ -691,16 +1192,121 @@ Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeTranscribeWaveFileOffline(
     double rtf = (audio_ms > 0.0) ? (compute_ms / audio_ms) : 0.0;
     double speech_ms = speech_samples * 1000.0 / 16000.0;
 
-    if (jOutMetrics && env->GetArrayLength(jOutMetrics) >= 5) {
-        jdouble m[5];
-        m[0] = rtf;
-        m[1] = compute_ms;
-        m[2] = audio_ms;
-        m[3] = static_cast<double>(vad_seg_count);
-        m[4] = speech_ms;
-        env->SetDoubleArrayRegion(jOutMetrics, 0, 5, m);
+    double avg_cpu = 0.0, peak_cpu = 0.0, avg_mem = 0.0, peak_mem = 0.0;
+    perf.Finalize(ctx->CurrentAsrMemMbLocked(), &avg_cpu, &peak_cpu, &avg_mem, &peak_mem);
+
+    if (jOutMetrics) {
+        jsize mlen = env->GetArrayLength(jOutMetrics);
+        if (mlen >= 5) {
+            jdouble m[9];
+            m[0] = rtf;
+            m[1] = compute_ms;
+            m[2] = audio_ms;
+            m[3] = static_cast<double>(std::max(1, vad_seg_count));
+            m[4] = speech_ms;
+            if (mlen >= 9) {
+                m[5] = avg_cpu;
+                m[6] = peak_cpu;
+                m[7] = avg_mem;
+                m[8] = peak_mem;
+                env->SetDoubleArrayRegion(jOutMetrics, 0, 9, m);
+            } else {
+                env->SetDoubleArrayRegion(jOutMetrics, 0, 5, m);
+            }
+        }
     }
 
     std::string final_str = joined_text.str();
     return env->NewStringUTF(final_str.c_str());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeMonotonicNs(
+        JNIEnv * /*env*/,
+        jclass /*cls*/) {
+    return static_cast<jlong>(MonotonicNs());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeProcessCpuTimeNs(
+        JNIEnv * /*env*/,
+        jclass /*cls*/) {
+    return static_cast<jlong>(ProcessCpuTimeNs());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeGetLogicalCores(
+        JNIEnv * /*env*/,
+        jclass /*cls*/) {
+    return static_cast<jint>(GetLogicalCores());
+}
+
+extern "C" JNIEXPORT jdouble JNICALL
+Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeReadProcessRssMb(
+        JNIEnv * /*env*/,
+        jclass /*cls*/) {
+    return static_cast<jdouble>(ReadProcessRssMbFast());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_ai_voxnexus_asr_demo_VoxNexusAsrBridge_nativeSampleSystemCpu(
+        JNIEnv *env,
+        jclass /*cls*/,
+        jlongArray ioProcStatTicks,
+        jdoubleArray outPct) {
+    static bool s_logged_mode = false;
+    uint64_t busy = 0ULL;
+    uint64_t total = 0ULL;
+
+    if (ReadProcStatCpuTicks(&busy, &total)) {
+        double pct = -1.0;
+        if (ioProcStatTicks && env->GetArrayLength(ioProcStatTicks) >= 2) {
+            jlong prev[2] = {0, 0};
+            env->GetLongArrayRegion(ioProcStatTicks, 0, 2, prev);
+            uint64_t prev_b = static_cast<uint64_t>(std::max<jlong>(0, prev[0]));
+            uint64_t prev_t = static_cast<uint64_t>(std::max<jlong>(0, prev[1]));
+            if (prev_t > 0ULL && total > prev_t) {
+                double db = static_cast<double>((busy >= prev_b) ? (busy - prev_b) : 0ULL);
+                double dt = static_cast<double>(total - prev_t);
+                pct = std::max(0.0, std::min(100.0, (db * 100.0) / dt));
+            }
+            prev[0] = static_cast<jlong>(busy);
+            prev[1] = static_cast<jlong>(total);
+            env->SetLongArrayRegion(ioProcStatTicks, 0, 2, prev);
+        }
+        if (outPct && env->GetArrayLength(outPct) >= 1) {
+            jdouble out_v = pct;
+            env->SetDoubleArrayRegion(outPct, 0, 1, &out_v);
+        }
+        if (!s_logged_mode) {
+            s_logged_mode = true;
+            LOGI("System CPU telemetry source: /proc/stat (%d logical cores)", GetLogicalCores());
+        }
+        return kSysCpuProcStat;
+    }
+
+    double freq_pct = 0.0;
+    if (ReadCpuFreqWeightedPercent(&freq_pct)) {
+        if (outPct && env->GetArrayLength(outPct) >= 1) {
+            jdouble out_v = freq_pct;
+            env->SetDoubleArrayRegion(outPct, 0, 1, &out_v);
+        }
+        if (!s_logged_mode) {
+            s_logged_mode = true;
+            LOGI("System CPU telemetry source: cpufreq scaling_cur_freq/cpuinfo_max_freq (%.1f%%, %d logical cores)",
+                 freq_pct, GetLogicalCores());
+        }
+        return kSysCpuCpuFreq;
+    }
+
+    if (outPct && env->GetArrayLength(outPct) >= 1) {
+        jdouble out_v = -1.0;
+        env->SetDoubleArrayRegion(outPct, 0, 1, &out_v);
+    }
+    if (!s_logged_mode) {
+        s_logged_mode = true;
+        LOGI("System CPU telemetry source: OS Isolated (/proc/stat and cpufreq SELinux-restricted, %d logical cores)",
+             GetLogicalCores());
+    }
+    return kSysCpuIsolated;
 }

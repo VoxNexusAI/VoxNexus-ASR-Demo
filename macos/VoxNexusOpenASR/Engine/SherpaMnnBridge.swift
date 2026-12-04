@@ -159,6 +159,8 @@ enum SherpaEngineError: LocalizedError {
 actor SherpaMnnBridge {
     private static let endpointTailZeros = [Float](repeating: 0.0, count: 9_600) // 0.60 s right-context flush @ 16 kHz
     private static let finalTailZeros = [Float](repeating: 0.0, count: 24_000)   // 1.50 s final stream flush @ 16 kHz
+    private static let mnnPoolWarmLock = NSLock()
+    private static var mnnPoolWarmed = false
 
     private var recognizer: OpaquePointer?
     private var streamVad: OpaquePointer?
@@ -252,6 +254,8 @@ actor SherpaMnnBridge {
         let tokPath = modelDir.appendingPathComponent("tokens.txt").path
         let vadPath = vadURL?.path ?? ""
 
+        Self.warmMnnThreadPoolIfNeeded(vadPath: vadPath, minThreads: max(threads, 4))
+
         let inferredPenalty = tokPath.withCString { vn_infer_blank_penalty($0) }
         let blankPenalty: Float = inferredPenalty > 0.0 ? inferredPenalty : language.recommendedBlankPenalty
 
@@ -336,7 +340,21 @@ actor SherpaMnnBridge {
         loadedLanguage = nil
     }
 
-    private static func makeSileroVad(path: String) -> OpaquePointer? {
+    private static func warmMnnThreadPoolIfNeeded(vadPath: String, minThreads: Int) {
+        guard !vadPath.isEmpty else { return }
+        mnnPoolWarmLock.lock()
+        let alreadyWarmed = mnnPoolWarmed
+        if !alreadyWarmed {
+            mnnPoolWarmed = true
+        }
+        mnnPoolWarmLock.unlock()
+        guard !alreadyWarmed else { return }
+        if let warmVad = makeSileroVad(path: vadPath, numThreads: max(4, minThreads)) {
+            SherpaMnnDestroyVoiceActivityDetector(warmVad)
+        }
+    }
+
+    private static func makeSileroVad(path: String, numThreads: Int = 1) -> OpaquePointer? {
         guard !path.isEmpty else { return nil }
         return path.withCString { modelCStr in
             "cpu".withCString { provCStr in
@@ -348,7 +366,7 @@ actor SherpaMnnBridge {
                 vadCfg.silero_vad.max_speech_duration = 20.0
                 vadCfg.silero_vad.window_size = 512
                 vadCfg.sample_rate = 16000
-                vadCfg.num_threads = 1
+                vadCfg.num_threads = Int32(max(1, numThreads))
                 vadCfg.provider = provCStr
                 vadCfg.debug = 0
                 return SherpaMnnCreateVoiceActivityDetector(&vadCfg, 60.0)

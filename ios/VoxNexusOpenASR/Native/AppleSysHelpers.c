@@ -5,12 +5,17 @@
 
 #include <errno.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/vm_page_size.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <time.h>
+#include <unistd.h>
 #include <zlib.h>
 
 static void vn_set_err(char *buf, size_t cap, const char *fmt, ...) {
@@ -76,6 +81,124 @@ double vn_mach_process_cpu_percent(void) {
         (vm_size_t)thread_count * sizeof(thread_act_t)
     );
     return total_cpu;
+}
+
+int vn_sys_logical_cores(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0) ? (int)n : 1;
+}
+
+uint64_t vn_monotonic_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+
+uint64_t vn_mach_process_cpu_time_ns(void) {
+    static mach_timebase_info_data_t s_tb = {0, 0};
+    if (s_tb.denom == 0) {
+        mach_timebase_info(&s_tb);
+        if (s_tb.denom == 0) {
+            s_tb.numer = 1;
+            s_tb.denom = 1;
+        }
+    }
+    task_absolutetime_info_data_t info;
+    memset(&info, 0, sizeof(info));
+    mach_msg_type_number_t count = TASK_ABSOLUTETIME_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_ABSOLUTETIME_INFO, (task_info_t)&info, &count);
+    if (kr != KERN_SUCCESS) {
+        return 0;
+    }
+    uint64_t total_mach = info.total_user + info.total_system;
+    return (total_mach / s_tb.denom) * s_tb.numer + ((total_mach % s_tb.denom) * s_tb.numer) / s_tb.denom;
+}
+
+void vn_mach_host_cpu_ticks(uint64_t *busy_ticks, uint64_t *total_ticks) {
+    if (!busy_ticks || !total_ticks) {
+        return;
+    }
+    *busy_ticks = 0;
+    *total_ticks = 0;
+
+    mach_port_t host = mach_host_self();
+    natural_t cpu_count = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t msg_count = 0;
+    kern_return_t kr = host_processor_info(
+        host,
+        PROCESSOR_CPU_LOAD_INFO,
+        &cpu_count,
+        &info,
+        &msg_count
+    );
+    if (kr == KERN_SUCCESS && info != NULL) {
+        processor_cpu_load_info_t load = (processor_cpu_load_info_t)info;
+        for (natural_t i = 0; i < cpu_count; ++i) {
+            uint64_t u = load[i].cpu_ticks[CPU_STATE_USER];
+            uint64_t s = load[i].cpu_ticks[CPU_STATE_SYSTEM];
+            uint64_t n = load[i].cpu_ticks[CPU_STATE_NICE];
+            uint64_t id = load[i].cpu_ticks[CPU_STATE_IDLE];
+            *busy_ticks += (u + s + n);
+            *total_ticks += (u + s + n + id);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)info, (vm_size_t)msg_count * sizeof(integer_t));
+    } else {
+        // Fallback for sandboxed physical iOS devices where host_processor_info returns KERN_NO_ACCESS
+        host_cpu_load_info_data_t hload;
+        memset(&hload, 0, sizeof(hload));
+        mach_msg_type_number_t hcnt = HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&hload, &hcnt) == KERN_SUCCESS) {
+            uint64_t u = hload.cpu_ticks[CPU_STATE_USER];
+            uint64_t s = hload.cpu_ticks[CPU_STATE_SYSTEM];
+            uint64_t n = hload.cpu_ticks[CPU_STATE_NICE];
+            uint64_t id = hload.cpu_ticks[CPU_STATE_IDLE];
+            *busy_ticks = (u + s + n);
+            *total_ticks = (u + s + n + id);
+        }
+    }
+    if (host != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), host);
+    }
+}
+
+void vn_mach_system_memory_gb(double *used_gb, double *total_gb) {
+    if (!used_gb || !total_gb) {
+        return;
+    }
+    *used_gb = 0.0;
+    *total_gb = 0.0;
+
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize > 0) {
+        *total_gb = (double)memsize / (1024.0 * 1024.0 * 1024.0);
+    }
+
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    host_page_size(host, &page_size);
+    if (page_size == 0) {
+        page_size = vm_kernel_page_size > 0 ? vm_kernel_page_size : 4096;
+    }
+
+    vm_statistics64_data_t vm_stat;
+    memset(&vm_stat, 0, sizeof(vm_stat));
+    mach_msg_type_number_t vm_cnt = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &vm_cnt) == KERN_SUCCESS) {
+        int64_t app_pages = (int64_t)vm_stat.internal_page_count - (int64_t)vm_stat.purgeable_count;
+        if (app_pages < 0) {
+            app_pages = 0;
+        }
+        uint64_t used_pages = (uint64_t)app_pages
+                            + (uint64_t)vm_stat.wire_count
+                            + (uint64_t)vm_stat.compressor_page_count;
+        *used_gb = ((double)used_pages * (double)page_size) / (1024.0 * 1024.0 * 1024.0);
+        if (*total_gb > 0.0 && *used_gb > *total_gb) {
+            *used_gb = *total_gb;
+        }
+    }
+    if (host != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), host);
+    }
 }
 
 static int vn_mkdir_p(const char *dir_path) {

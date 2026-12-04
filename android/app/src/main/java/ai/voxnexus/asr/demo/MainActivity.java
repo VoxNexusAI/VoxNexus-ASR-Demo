@@ -13,6 +13,8 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -29,6 +31,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -64,9 +67,25 @@ public class MainActivity extends Activity {
 
     private static final int REQ_RECORD_AUDIO = 1001;
     private static final int REQ_IMPORT_MODEL_ZIP = 1002;
-    private static final int REQ_PICK_WAV_FILE = 1003;
+    private static final int REQ_PICK_WAV_OFFLINE = 1003;
     private static final int REQ_IMPORT_MODEL_DIR = 1004;
     private static final int REQ_IMPORT_LOOSE_FILES = 1005;
+    private static final int REQ_PICK_WAV_STREAM = 1006;
+
+    // BrandPalette matching macOS/iOS ContentView.swift
+    private static final int COL_BG_CANVAS = Color.parseColor("#0B1220");
+    private static final int COL_CARD_BG = Color.parseColor("#131D30");
+    private static final int COL_CARD_ELEVATED = Color.parseColor("#19263E");
+    private static final int COL_CARD_BORDER = Color.parseColor("#2B3D5E");
+    private static final int COL_TEXT_PRIMARY = Color.parseColor("#F4F7FC");
+    private static final int COL_TEXT_SECONDARY = Color.parseColor("#A2B2CC");
+    private static final int COL_TEXT_MUTED = Color.parseColor("#7E91B0");
+    private static final int COL_ACCENT_CYAN = Color.parseColor("#09D5EE");
+    private static final int COL_ACCENT_BLUE = Color.parseColor("#38BDF8");
+    private static final int COL_ACCENT_VIOLET = Color.parseColor("#A78BFA");
+    private static final int COL_OK_GREEN = Color.parseColor("#10B981");
+    private static final int COL_WARN_AMBER = Color.parseColor("#F59E0B");
+    private static final int COL_DANGER_RED = Color.parseColor("#EF4444");
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService workerPool = Executors.newSingleThreadExecutor();
@@ -74,60 +93,128 @@ public class MainActivity extends Activity {
 
     private String selectedLang = "zh";
     private String loadedLang = null;
+    private int selectedThreads = 2;
+    private int loadedThreads = 0;
     private volatile long engineHandle = 0L;
     private volatile double lastColdLoadMs = 0.0;
     private File unpackedVadFile;
 
-    private int activeTab = 0; // 0 = Live Streaming Mic, 1 = Offline File
+    private int activeTab = 0; // 0 = Streaming (60 ms), 1 = Offline File
     private final AtomicBoolean isMicRecording = new AtomicBoolean(false);
-    private final AtomicBoolean isSimStreaming = new AtomicBoolean(false);
-    private Thread micThread;
+    private final AtomicBoolean isBusy = new AtomicBoolean(false);
+    private volatile Thread micThread;
 
-    // UI references
+    // Telemetry HUD state (mirrors macOS TelemetrySnapshot)
+    private double hudRtf = 0.0;
+    private double hudFirstTokenMs = 0.0;
+    private double hudDecodeMs = 0.0;
+    private double hudAudioSec = 0.0;
+    private double hudAsrMemCurrentMb = 0.0;
+    private double hudAsrMemAvgMb = 0.0;
+    private double hudAsrMemPeakMb = 0.0;
+    private double hudUiShellMb = 0.0;
+    private double hudAsrCpuCurrentPct = 0.0;
+    private double hudAsrCpuAvgPct = 0.0;
+    private double hudAsrCpuPeakPct = 0.0;
+    private int hudSysCores = 1;
+    private int hudSysCpuMode = VoxNexusAsrBridge.SYS_CPU_ISOLATED;
+    private double hudSysCpuPct = -1.0;
+    private double hudSysMemUsedGb = 0.0;
+    private double hudSysMemTotalGb = 0.0;
+    private boolean hudHasRunStats = false;
+    private boolean lastRunWasFile = false;
+    private int hudVadSegments = 0;
+    private String lastRunSourceLabel = "Idle";
+    private String rawTranscriptText = "";
+
+    // UI references — Header & Controls
+    private TextView tvModelPill;
+    private Button btnManageModels;
     private Button btnLangZh;
     private Button btnLangEn;
-    private TextView tvModelBadge;
-    private TextView tvModelDirStatus;
-    private Button btnHfGate;
-    private Button btnLoadModel;
-
-    private TextView tvMetricRtf;
-    private TextView tvMetricLatency;
-    private TextView tvMetricLatencySub;
-    private TextView tvMetricPss;
-    private TextView tvMetricCpu;
-    private TextView tvVadPill;
-
     private Button btnTabStream;
     private Button btnTabOffline;
+    private TextView tvCpuLockLabel;
+    private Button btnThread1;
+    private Button btnThread2;
+    private Button btnThread4;
+
+    // UI references — Action Bar
     private LinearLayout panelStreamControls;
     private LinearLayout panelOfflineControls;
     private Button btnMicToggle;
     private Button btnStreamSample;
+    private Button btnStreamPickWav;
     private Button btnOfflineSample;
     private Button btnOfflinePickWav;
-    private TextView tvModeSubStatus;
-    private TextView tvTranscript;
 
-    private final Runnable periodicTelemetryTick = new Runnable() {
+    // UI references — 4-Card Telemetry HUD
+    private MetricCardViews cardRtf;
+    private MetricCardViews cardLatency;
+    private MetricCardViews cardMemory;
+    private MetricCardViews cardCpu;
+
+    // UI references — Transcript & Footer
+    private TextView tvSourceBadge;
+    private Button btnCopyTranscript;
+    private Button btnClearTranscript;
+    private LinearLayout emptyModelBanner;
+    private TextView tvEmptyModelTitle;
+    private TextView tvEmptyModelBody;
+    private TextView tvTranscript;
+    private TextView tvVadPill;
+    private TextView tvModeSubStatus;
+
+    private static final class MetricCardViews {
+        final LinearLayout root;
+        final TextView tvTitle;
+        final TextView tvBadge;
+        final TextView tvValue;
+        final TextView tvPrimaryDetail;
+        final TextView tvSystemDetail;
+        final int accentColor;
+
+        MetricCardViews(
+                LinearLayout root,
+                TextView tvTitle,
+                TextView tvBadge,
+                TextView tvValue,
+                TextView tvPrimaryDetail,
+                TextView tvSystemDetail,
+                int accentColor) {
+            this.root = root;
+            this.tvTitle = tvTitle;
+            this.tvBadge = tvBadge;
+            this.tvValue = tvValue;
+            this.tvPrimaryDetail = tvPrimaryDetail;
+            this.tvSystemDetail = tvSystemDetail;
+            this.accentColor = accentColor;
+        }
+    }
+
+    // 1.0 s foreground-only System RAM & CPU ticker (paused in onStop, resumed in onStart)
+    private final Runnable sysTelemetryTick = new Runnable() {
         @Override
         public void run() {
-            double pss = TelemetrySampler.readProcessPssMb();
-            tvMetricPss.setText(String.format(Locale.US, "%.1f MB", pss));
-            if (isMicRecording.get() || isSimStreaming.get()) {
-                double cpu = telemetry.sampleRollingCpuPercent();
-                tvMetricCpu.setText(String.format(Locale.US, "%.1f %%", cpu));
-            }
-            uiHandler.postDelayed(this, 600L);
+            pollSystemTelemetryNow();
+            uiHandler.postDelayed(this, 1000L);
         }
     };
+
+    private boolean isConfigLocked() {
+        return isMicRecording.get() || isBusy.get();
+    }
 
     private int dp(float v) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
-    private GradientDrawable roundedBg(int fill, int stroke, int radDp) {
+    private static int withAlpha(int color, int alpha) {
+        return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
+    }
+
+    private GradientDrawable roundedBg(int fill, int stroke, float radDp) {
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(fill);
         gd.setCornerRadius(dp(radDp));
@@ -135,10 +222,22 @@ public class MainActivity extends Activity {
         return gd;
     }
 
+    private static void enableSingleLineAutoShrink(TextView tv, int minSp, int maxSp) {
+        tv.setSingleLine(true);
+        tv.setMaxLines(1);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            tv.setAutoSizeTextTypeUniformWithConfiguration(
+                    minSp, maxSp, 1, TypedValue.COMPLEX_UNIT_SP);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        hudSysCores = telemetry.getNumCores();
 
         buildDarkContentView();
 
@@ -148,8 +247,9 @@ public class MainActivity extends Activity {
             Log.e(TAG, "Failed unpacking bundled Silero VAD / sample WAVs", t);
         }
 
-        updateLanguageSelectionUi(false);
-        uiHandler.postDelayed(periodicTelemetryTick, 400L);
+        pollSystemTelemetryNow();
+        refreshAllControlsUi();
+        refreshTelemetryHudUi();
 
         Intent startIntent = getIntent();
         boolean isAutoTest = startIntent != null && startIntent.hasExtra("auto_test_lang");
@@ -158,10 +258,33 @@ public class MainActivity extends Activity {
             if (!sp.getBoolean(KEY_NOTICE_ACK, false)) {
                 showRegistrationNoticeDialog();
             }
-            maybeAutoLoadSelectedModel();
+            // Wait until DecorView renders Frame 1 and HWUI swapchain settles before locking UI shell baseline
+            getWindow().getDecorView().post(() -> uiHandler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                telemetry.captureSettledUiBaseline(engineHandle != 0L);
+                pollSystemTelemetryNow();
+                maybeAutoLoadSelectedModel();
+            }, 220L));
         } else {
-            handleAutoTestIntent(startIntent);
+            getWindow().getDecorView().post(() -> uiHandler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                telemetry.captureSettledUiBaseline(engineHandle != 0L);
+                handleAutoTestIntent(startIntent);
+            }, 220L));
         }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        uiHandler.removeCallbacks(sysTelemetryTick);
+        uiHandler.post(sysTelemetryTick);
+    }
+
+    @Override
+    protected void onStop() {
+        uiHandler.removeCallbacks(sysTelemetryTick);
+        super.onStop();
     }
 
     @Override
@@ -176,10 +299,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacksAndMessages(null);
-        stopStreamingSession();
+        isMicRecording.set(false);
         workerPool.execute(() -> {
+            joinMicThreadQuietly();
             long h = engineHandle;
             engineHandle = 0L;
+            loadedLang = null;
+            loadedThreads = 0;
             if (h != 0L) {
                 VoxNexusAsrBridge.nativeDestroyEngine(h);
             }
@@ -188,287 +314,378 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private void joinMicThreadQuietly() {
+        Thread t = micThread;
+        if (t != null && t != Thread.currentThread()) {
+            try {
+                t.join(1500L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    // ==================== Layout Construction ====================
+
     private void buildDarkContentView() {
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
-        outer.setBackgroundColor(Color.parseColor("#070B14"));
+        outer.setBackgroundColor(COL_BG_CANVAS);
 
-        // 1. Top Header Bar
+        // 1. Top Header Bar (matches iOS/macOS Header)
         LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setPadding(dp(14), dp(12), dp(14), dp(12));
-        topBar.setBackgroundColor(Color.parseColor("#0F172A"));
+        topBar.setOrientation(LinearLayout.VERTICAL);
+        topBar.setPadding(dp(14), dp(10), dp(14), dp(10));
+        topBar.setBackgroundColor(COL_CARD_BG);
 
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout headerRow1 = new LinearLayout(this);
+        headerRow1.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow1.setGravity(Gravity.CENTER_VERTICAL);
+
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("VoxNexus ASR");
-        tvTitle.setTextColor(Color.parseColor("#F8FAFC"));
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        tvTitle.setText("VoxNexus OpenASR");
+        tvTitle.setTextColor(COL_TEXT_PRIMARY);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
         tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        titleCol.addView(tvTitle);
+        tvTitle.setSingleLine(true);
+        headerRow1.addView(tvTitle);
 
-        TextView tvSub = new TextView(this);
-        tvSub.setText("VoxNexus-sherpa-mnn · Silero VAD · 100% On-Device");
-        tvSub.setTextColor(Color.parseColor("#64748B"));
-        tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        titleCol.addView(tvSub);
-        topBar.addView(titleCol, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        View headerSpacer1 = new View(this);
+        headerRow1.addView(headerSpacer1, new LinearLayout.LayoutParams(0, dp(1), 1f));
 
-        Button btnNotice = makeSmallTopBtn("Register", "#00E5A0", "#08291F");
-        btnNotice.setOnClickListener(v -> showRegistrationNoticeDialog());
-        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
-        nlp.rightMargin = dp(8);
-        topBar.addView(btnNotice, nlp);
+        TextView tvVer = new TextView(this);
+        tvVer.setText("v0.1.0 · MNN 3.6.2");
+        tvVer.setTextColor(COL_ACCENT_CYAN);
+        tvVer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tvVer.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvVer.setSingleLine(true);
+        tvVer.setPadding(dp(8), dp(2), dp(8), dp(2));
+        tvVer.setBackground(roundedBg(withAlpha(COL_ACCENT_CYAN, 36), 0, 99));
+        headerRow1.addView(tvVer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        Button btnLicenses = makeSmallTopBtn("Licenses & Privacy", "#38BDF8", "#0B243C");
-        btnLicenses.setOnClickListener(v -> startActivity(new Intent(this, LicenseActivity.class)));
-        topBar.addView(btnLicenses, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-
-        outer.addView(topBar, new LinearLayout.LayoutParams(
+        topBar.addView(headerRow1, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout headerRow2 = new LinearLayout(this);
+        headerRow2.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow2.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hr2Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hr2Lp.topMargin = dp(7);
+
+        tvModelPill = new TextView(this);
+        tvModelPill.setText("● Not Installed");
+        tvModelPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tvModelPill.setTypeface(Typeface.DEFAULT_BOLD);
+        tvModelPill.setSingleLine(true);
+        tvModelPill.setPadding(dp(8), dp(4), dp(8), dp(4));
+        headerRow2.addView(tvModelPill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View headerSpacer2 = new View(this);
+        headerRow2.addView(headerSpacer2, new LinearLayout.LayoutParams(0, dp(1), 1f));
+
+        btnManageModels = makeTopPillBtn("Models", COL_ACCENT_CYAN, COL_CARD_ELEVATED);
+        btnManageModels.setOnClickListener(v -> {
+            if (!isConfigLocked()) {
+                showModelManagerDialog();
+            }
+        });
+        LinearLayout.LayoutParams mdlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+        mdlLp.rightMargin = dp(5);
+        headerRow2.addView(btnManageModels, mdlLp);
+
+        Button btnRegister = makeTopPillBtn("Register", COL_OK_GREEN, withAlpha(COL_OK_GREEN, 28));
+        btnRegister.setOnClickListener(v -> showRegistrationNoticeDialog());
+        LinearLayout.LayoutParams regLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+        regLp.rightMargin = dp(5);
+        headerRow2.addView(btnRegister, regLp);
+
+        Button btnLicenses = makeTopPillBtn("Legal", COL_TEXT_SECONDARY, COL_CARD_ELEVATED);
+        btnLicenses.setOnClickListener(v -> startActivity(new Intent(this, LicenseActivity.class)));
+        headerRow2.addView(btnLicenses, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
+
+        topBar.addView(headerRow2, hr2Lp);
+
+        View topBorder = new View(this);
+        topBorder.setBackgroundColor(COL_CARD_BORDER);
+        outer.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        outer.addView(topBorder, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // Scrollable Body
         ScrollView scroll = new ScrollView(this);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(14), dp(12), dp(14), dp(24));
+        body.setPadding(dp(12), dp(10), dp(12), dp(20));
 
-        // 2. Model Manager Card (#3b Customer Registration Funnel)
-        LinearLayout modelCard = makeCard();
-        LinearLayout modelHeader = new LinearLayout(this);
-        modelHeader.setOrientation(LinearLayout.HORIZONTAL);
-        modelHeader.setGravity(Gravity.CENTER_VERTICAL);
+        // 2. Controls Card (Language + Mode + CPU 1T/2T/4T with Lock Indicator)
+        LinearLayout controlsCard = makeCard();
 
-        TextView tvMgrTitle = new TextView(this);
-        tvMgrTitle.setText("Model Manager · Single-Model On-Demand Loader");
-        tvMgrTitle.setTextColor(Color.parseColor("#E2E8F0"));
-        tvMgrTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        tvMgrTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        modelHeader.addView(tvMgrTitle, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        tvModelBadge = new TextView(this);
-        tvModelBadge.setText("Unloaded");
-        tvModelBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tvModelBadge.setTypeface(Typeface.DEFAULT_BOLD);
-        tvModelBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
-        modelHeader.addView(tvModelBadge);
-        modelCard.addView(modelHeader);
-
-        // Language Radio / Segmented Selector
         LinearLayout langRow = new LinearLayout(this);
         langRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams langRowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
-        langRowLp.topMargin = dp(10);
-
-        btnLangZh = new Button(this);
-        btnLangZh.setText("Chinese (VoxNexus-ASR-zh)");
-        btnLangZh.setAllCaps(false);
-        btnLangZh.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        btnLangZh = makeSegmentBtn("Chinese (ZH-28M)");
         btnLangZh.setOnClickListener(v -> selectLanguage("zh"));
-        LinearLayout.LayoutParams zhlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        zhlp.rightMargin = dp(6);
-        langRow.addView(btnLangZh, zhlp);
+        LinearLayout.LayoutParams zhLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        zhLp.rightMargin = dp(6);
+        langRow.addView(btnLangZh, zhLp);
 
-        btnLangEn = new Button(this);
-        btnLangEn.setText("English (VoxNexus-ASR-en)");
-        btnLangEn.setAllCaps(false);
-        btnLangEn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        btnLangEn = makeSegmentBtn("English (EN-24M)");
         btnLangEn.setOnClickListener(v -> selectLanguage("en"));
-        langRow.addView(btnLangEn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        modelCard.addView(langRow, langRowLp);
+        langRow.addView(btnLangEn, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        controlsCard.addView(langRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        tvModelDirStatus = new TextView(this);
-        tvModelDirStatus.setTextColor(Color.parseColor("#94A3B8"));
-        tvModelDirStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tvModelDirStatus.setPadding(0, dp(8), 0, dp(8));
-        modelCard.addView(tvModelDirStatus);
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams modeRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeRowLp.topMargin = dp(7);
 
-        // Funnel Action 1
-        btnHfGate = makeFullActionBtn(
-                "1. Open Hugging Face (Download VoxNexus-ASR-zh-mnn.zip)",
-                "#38BDF8", "#0B243C");
-        btnHfGate.setOnClickListener(v -> openUrl(ModelRepository.getHfRepoUrl(selectedLang)));
-        modelCard.addView(btnHfGate, btnMarginLp());
+        btnTabStream = makeSegmentBtn("Streaming (60 ms)");
+        btnTabStream.setOnClickListener(v -> switchModeTab(0));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        stLp.rightMargin = dp(6);
+        modeRow.addView(btnTabStream, stLp);
 
-        // Funnel Action 2
-        Button btnHfDownload = makeFullActionBtn(
-                "2. In-App Download with HF Token (Auto Extract)",
-                "#00E5A0", "#07281E");
-        btnHfDownload.setOnClickListener(v -> showHfTokenDownloadDialog());
-        modelCard.addView(btnHfDownload, btnMarginLp());
+        btnTabOffline = makeSegmentBtn("Offline File");
+        btnTabOffline.setOnClickListener(v -> switchModeTab(1));
+        modeRow.addView(btnTabOffline, new LinearLayout.LayoutParams(0, dp(34), 1f));
+        controlsCard.addView(modeRow, modeRowLp);
 
-        // Funnel Action 3 + Load Row
-        LinearLayout offlineRow = new LinearLayout(this);
-        offlineRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button btnOfflineImport = makeFullActionBtn(
-                "Import ZIP / Folder / Files",
-                "#FBBF24", "#2B2108");
-        btnOfflineImport.setOnClickListener(v -> showOfflineImportDialog());
-        LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(0, dp(38), 1.25f);
-        impLp.rightMargin = dp(6);
-        offlineRow.addView(btnOfflineImport, impLp);
+        LinearLayout threadRow = new LinearLayout(this);
+        threadRow.setOrientation(LinearLayout.HORIZONTAL);
+        threadRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams threadRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        threadRowLp.topMargin = dp(7);
 
-        btnLoadModel = makeFullActionBtn(
-                "Load Model",
-                "#A78BFA", "#1F1638");
-        btnLoadModel.setOnClickListener(v -> loadSelectedModelAsync(null));
-        offlineRow.addView(btnLoadModel, new LinearLayout.LayoutParams(0, dp(38), 0.75f));
-        modelCard.addView(offlineRow);
-
-        body.addView(modelCard, cardMarginLp());
-
-        // 3. 4-Metric Real-Time Telemetry HUD (#3d)
-        LinearLayout hudCard = makeCard();
-        LinearLayout hudTitleRow = new LinearLayout(this);
-        hudTitleRow.setOrientation(LinearLayout.HORIZONTAL);
-        hudTitleRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView tvHudTitle = new TextView(this);
-        tvHudTitle.setText("Real-Time Telemetry");
-        tvHudTitle.setTextColor(Color.parseColor("#E2E8F0"));
-        tvHudTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        tvHudTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        hudTitleRow.addView(tvHudTitle, new LinearLayout.LayoutParams(
+        tvCpuLockLabel = new TextView(this);
+        tvCpuLockLabel.setText("CPU Threads:");
+        tvCpuLockLabel.setTextColor(COL_TEXT_SECONDARY);
+        tvCpuLockLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvCpuLockLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        tvCpuLockLabel.setSingleLine(true);
+        threadRow.addView(tvCpuLockLabel, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        tvVadPill = new TextView(this);
-        tvVadPill.setText("Silero VAD · Standby");
-        tvVadPill.setTextColor(Color.parseColor("#94A3B8"));
-        tvVadPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        tvVadPill.setPadding(dp(8), dp(3), dp(8), dp(3));
-        tvVadPill.setBackground(roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 99));
-        hudTitleRow.addView(tvVadPill);
-        hudCard.addView(hudTitleRow);
+        btnThread1 = makeThreadBtn("1T", 1);
+        btnThread2 = makeThreadBtn("2T", 2);
+        btnThread4 = makeThreadBtn("4T", 4);
+        LinearLayout.LayoutParams tb1Lp = new LinearLayout.LayoutParams(dp(50), dp(31));
+        tb1Lp.rightMargin = dp(5);
+        LinearLayout.LayoutParams tb2Lp = new LinearLayout.LayoutParams(dp(50), dp(31));
+        tb2Lp.rightMargin = dp(5);
+        LinearLayout.LayoutParams tb4Lp = new LinearLayout.LayoutParams(dp(50), dp(31));
+        threadRow.addView(btnThread1, tb1Lp);
+        threadRow.addView(btnThread2, tb2Lp);
+        threadRow.addView(btnThread4, tb4Lp);
+        controlsCard.addView(threadRow, threadRowLp);
 
-        LinearLayout gridRow1 = new LinearLayout(this);
-        gridRow1.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams grLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        grLp.topMargin = dp(8);
+        body.addView(controlsCard, cardMarginLp());
 
-        tvMetricRtf = new TextView(this);
-        TextView rtfSub = new TextView(this);
-        LinearLayout cRtf = makeMetricTile("RTF (Real-Time Factor)", "--", "Lower is faster (<1.0 real-time)", "#00E5A0", tvMetricRtf, rtfSub);
-        LinearLayout.LayoutParams m1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        m1Lp.rightMargin = dp(8);
-        gridRow1.addView(cRtf, m1Lp);
+        // 3. Action Bar Card (Streaming vs Offline actions)
+        LinearLayout actionCard = makeCard();
 
-        tvMetricLatency = new TextView(this);
-        tvMetricLatencySub = new TextView(this);
-        LinearLayout cLat = makeMetricTile("Latency", "-- ms", "First-token / Whole-segment ms", "#38BDF8", tvMetricLatency, tvMetricLatencySub);
-        gridRow1.addView(cLat, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        hudCard.addView(gridRow1, grLp);
-
-        LinearLayout gridRow2 = new LinearLayout(this);
-        gridRow2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams gr2Lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        gr2Lp.topMargin = dp(8);
-
-        tvMetricPss = new TextView(this);
-        TextView pssSub = new TextView(this);
-        LinearLayout cPss = makeMetricTile("Memory (Process PSS)",
-                String.format(Locale.US, "%.1f MB", TelemetrySampler.readProcessPssMb()),
-                "Debug.getPss() physical footprint", "#A78BFA", tvMetricPss, pssSub);
-        LinearLayout.LayoutParams m3Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        m3Lp.rightMargin = dp(8);
-        gridRow2.addView(cPss, m3Lp);
-
-        tvMetricCpu = new TextView(this);
-        TextView cpuSub = new TextView(this);
-        LinearLayout cCpu = makeMetricTile("CPU Usage", "0.0 %",
-                "/proc/self/stat (" + telemetry.getNumCores() + "-core normalized)", "#FBBF24", tvMetricCpu, cpuSub);
-        gridRow2.addView(cCpu, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        hudCard.addView(gridRow2, gr2Lp);
-
-        body.addView(hudCard, cardMarginLp());
-
-        // 4. Dual Transcription Mode Card (#3c)
-        LinearLayout asrCard = makeCard();
-        LinearLayout tabRow = new LinearLayout(this);
-        tabRow.setOrientation(LinearLayout.HORIZONTAL);
-
-        btnTabStream = new Button(this);
-        btnTabStream.setText("Live Streaming Mic");
-        btnTabStream.setAllCaps(false);
-        btnTabStream.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        btnTabStream.setOnClickListener(v -> switchModeTab(0));
-        LinearLayout.LayoutParams t1Lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
-        t1Lp.rightMargin = dp(6);
-        tabRow.addView(btnTabStream, t1Lp);
-
-        btnTabOffline = new Button(this);
-        btnTabOffline.setText("Offline Audio File");
-        btnTabOffline.setAllCaps(false);
-        btnTabOffline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        btnTabOffline.setOnClickListener(v -> switchModeTab(1));
-        tabRow.addView(btnTabOffline, new LinearLayout.LayoutParams(0, dp(38), 1f));
-        asrCard.addView(tabRow);
-
-        // Tab 1 controls
         panelStreamControls = new LinearLayout(this);
-        panelStreamControls.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams pscLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pscLp.topMargin = dp(10);
+        panelStreamControls.setOrientation(LinearLayout.VERTICAL);
 
-        btnMicToggle = makeFullActionBtn("● Start Live Mic", "#00E5A0", "#07281E");
+        btnMicToggle = makeActionBtn("● Start Live Mic", COL_BG_CANVAS, COL_ACCENT_CYAN, COL_ACCENT_CYAN);
         btnMicToggle.setOnClickListener(v -> toggleLiveMicrophone());
-        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(0, dp(42), 1.15f);
-        micLp.rightMargin = dp(6);
-        panelStreamControls.addView(btnMicToggle, micLp);
+        panelStreamControls.addView(btnMicToggle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
 
-        btnStreamSample = makeFullActionBtn("▶ Stream 4s Sample", "#38BDF8", "#0B243C");
-        btnStreamSample.setOnClickListener(v -> runSimulatedStreamingSample());
-        panelStreamControls.addView(btnStreamSample, new LinearLayout.LayoutParams(0, dp(42), 0.85f));
-        asrCard.addView(panelStreamControls, pscLp);
+        LinearLayout streamFileRow = new LinearLayout(this);
+        streamFileRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams sfrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sfrLp.topMargin = dp(7);
 
-        // Tab 2 controls
+        btnStreamSample = makeActionBtn("▶ Sample (4.0s)", COL_TEXT_PRIMARY, COL_CARD_ELEVATED, withAlpha(COL_ACCENT_CYAN, 120));
+        btnStreamSample.setOnClickListener(v -> runStreamingSample());
+        LinearLayout.LayoutParams ssLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        ssLp.rightMargin = dp(6);
+        streamFileRow.addView(btnStreamSample, ssLp);
+
+        btnStreamPickWav = makeActionBtn("Stream WAV...", COL_TEXT_SECONDARY, COL_CARD_ELEVATED, COL_CARD_BORDER);
+        btnStreamPickWav.setOnClickListener(v -> pickWavFile(true));
+        streamFileRow.addView(btnStreamPickWav, new LinearLayout.LayoutParams(0, dp(36), 1f));
+
+        panelStreamControls.addView(streamFileRow, sfrLp);
+        actionCard.addView(panelStreamControls);
+
         panelOfflineControls = new LinearLayout(this);
         panelOfflineControls.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams pocLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pocLp.topMargin = dp(10);
 
-        btnOfflineSample = makeFullActionBtn("⚡ Transcribe 4s Sample", "#00E5A0", "#07281E");
+        btnOfflineSample = makeActionBtn("⚡ Transcribe Sample (4.0s)", COL_BG_CANVAS, COL_ACCENT_CYAN, COL_ACCENT_CYAN);
         btnOfflineSample.setOnClickListener(v -> runOfflineBuiltinSample());
-        LinearLayout.LayoutParams osLp = new LinearLayout.LayoutParams(0, dp(42), 1.05f);
+        LinearLayout.LayoutParams osLp = new LinearLayout.LayoutParams(0, dp(38), 1.15f);
         osLp.rightMargin = dp(6);
         panelOfflineControls.addView(btnOfflineSample, osLp);
 
-        btnOfflinePickWav = makeFullActionBtn("📂 Pick Local WAV", "#38BDF8", "#0B243C");
-        btnOfflinePickWav.setOnClickListener(v -> pickOfflineWavFile());
-        panelOfflineControls.addView(btnOfflinePickWav, new LinearLayout.LayoutParams(0, dp(42), 0.95f));
-        asrCard.addView(panelOfflineControls, pocLp);
+        btnOfflinePickWav = makeActionBtn("Select WAV...", COL_TEXT_PRIMARY, COL_CARD_ELEVATED, COL_CARD_BORDER);
+        btnOfflinePickWav.setOnClickListener(v -> pickWavFile(false));
+        panelOfflineControls.addView(btnOfflinePickWav, new LinearLayout.LayoutParams(0, dp(38), 0.85f));
+        actionCard.addView(panelOfflineControls);
 
-        tvModeSubStatus = new TextView(this);
-        tvModeSubStatus.setText("Ready: Load a model above to start live streaming recognition or offline WAV transcription.");
-        tvModeSubStatus.setTextColor(Color.parseColor("#94A3B8"));
-        tvModeSubStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tvModeSubStatus.setPadding(0, dp(10), 0, dp(8));
-        asrCard.addView(tvModeSubStatus);
+        body.addView(actionCard, cardMarginLp());
 
+        // 4. 4-Card Telemetry HUD (2x2 Grid matching macOS ContentView.swift)
+        LinearLayout gridRow1 = new LinearLayout(this);
+        gridRow1.setOrientation(LinearLayout.HORIZONTAL);
+        cardRtf = buildMetricCard("RTF", "0.0000", "ASR Compute / Audio", "Cold Load: 0.0 ms", COL_ACCENT_CYAN);
+        cardLatency = buildMetricCard("FIRST TOKEN", "0.0 ms", "Total Compute: 0.0 ms", "Silero VAD: 0 seg", COL_ACCENT_BLUE);
+
+        LinearLayout.LayoutParams c1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        c1Lp.rightMargin = dp(8);
+        gridRow1.addView(cardRtf.root, c1Lp);
+        gridRow1.addView(cardLatency.root, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams gr1Outer = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gr1Outer.bottomMargin = dp(8);
+        body.addView(gridRow1, gr1Outer);
+
+        LinearLayout gridRow2 = new LinearLayout(this);
+        gridRow2.setOrientation(LinearLayout.HORIZONTAL);
+        cardMemory = buildMetricCard("ASR MEMORY", "0.0 MB", "No ASR Model Installed", "Sys --/-- GB · UI --M", COL_OK_GREEN);
+        cardCpu = buildMetricCard("ASR CPU LOAD", "0.0 %", "ASR Idle (2-Thread Engine)", "8-Core CPU", COL_ACCENT_VIOLET);
+
+        LinearLayout.LayoutParams c3Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        c3Lp.rightMargin = dp(8);
+        gridRow2.addView(cardMemory.root, c3Lp);
+        gridRow2.addView(cardCpu.root, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        body.addView(gridRow2, cardMarginLp());
+
+        // 5. Transcript Output Card
+        LinearLayout transcriptCard = makeCard();
+
+        LinearLayout transHeader = new LinearLayout(this);
+        transHeader.setOrientation(LinearLayout.HORIZONTAL);
+        transHeader.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tvTransLbl = new TextView(this);
+        tvTransLbl.setText("TRANSCRIPT");
+        tvTransLbl.setTextColor(COL_TEXT_SECONDARY);
+        tvTransLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvTransLbl.setTypeface(Typeface.DEFAULT_BOLD);
+        tvTransLbl.setSingleLine(true);
+        transHeader.addView(tvTransLbl);
+
+        tvSourceBadge = new TextView(this);
+        tvSourceBadge.setText("Idle");
+        tvSourceBadge.setTextColor(COL_ACCENT_CYAN);
+        tvSourceBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        tvSourceBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvSourceBadge.setSingleLine(true);
+        tvSourceBadge.setMaxWidth(dp(145));
+        tvSourceBadge.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        tvSourceBadge.setPadding(dp(7), dp(2), dp(7), dp(2));
+        tvSourceBadge.setBackground(roundedBg(withAlpha(COL_ACCENT_CYAN, 32), 0, 99));
+        LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srcLp.leftMargin = dp(6);
+        transHeader.addView(tvSourceBadge, srcLp);
+
+        View transSpacer = new View(this);
+        transHeader.addView(transSpacer, new LinearLayout.LayoutParams(0, dp(1), 1f));
+
+        btnCopyTranscript = makeMiniUtilityBtn("Copy", COL_TEXT_PRIMARY);
+        btnCopyTranscript.setOnClickListener(v -> copyTranscriptToClipboard());
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26));
+        cpLp.rightMargin = dp(5);
+        transHeader.addView(btnCopyTranscript, cpLp);
+
+        btnClearTranscript = makeMiniUtilityBtn("Clear", COL_TEXT_SECONDARY);
+        btnClearTranscript.setOnClickListener(v -> clearTranscript());
+        transHeader.addView(btnClearTranscript, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)));
+
+        transcriptCard.addView(transHeader, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Empty-model onboarding banner inside transcript card
+        emptyModelBanner = new LinearLayout(this);
+        emptyModelBanner.setOrientation(LinearLayout.VERTICAL);
+        emptyModelBanner.setGravity(Gravity.CENTER_HORIZONTAL);
+        emptyModelBanner.setPadding(dp(12), dp(14), dp(12), dp(10));
+
+        tvEmptyModelTitle = new TextView(this);
+        tvEmptyModelTitle.setTextColor(COL_TEXT_PRIMARY);
+        tvEmptyModelTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        tvEmptyModelTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvEmptyModelTitle.setGravity(Gravity.CENTER);
+        emptyModelBanner.addView(tvEmptyModelTitle);
+
+        tvEmptyModelBody = new TextView(this);
+        tvEmptyModelBody.setTextColor(COL_TEXT_SECONDARY);
+        tvEmptyModelBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvEmptyModelBody.setGravity(Gravity.CENTER);
+        tvEmptyModelBody.setPadding(0, dp(6), 0, dp(10));
+        emptyModelBanner.addView(tvEmptyModelBody);
+
+        Button btnOpenImporter = makeActionBtn("Open Model Importer", COL_BG_CANVAS, COL_ACCENT_CYAN, COL_ACCENT_CYAN);
+        btnOpenImporter.setOnClickListener(v -> showModelManagerDialog());
+        emptyModelBanner.addView(btnOpenImporter, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+        transcriptCard.addView(emptyModelBanner);
+
+        // Transcript text box
         LinearLayout transcriptBox = new LinearLayout(this);
         transcriptBox.setOrientation(LinearLayout.VERTICAL);
-        transcriptBox.setMinimumHeight(dp(130));
-        transcriptBox.setPadding(dp(12), dp(12), dp(12), dp(12));
-        transcriptBox.setBackground(roundedBg(Color.parseColor("#090E1A"), Color.parseColor("#1E293B"), 10));
+        transcriptBox.setMinimumHeight(dp(105));
+        transcriptBox.setPadding(dp(10), dp(10), dp(10), dp(10));
+        transcriptBox.setBackground(roundedBg(COL_BG_CANVAS, COL_CARD_BORDER, 9));
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tbLp.topMargin = dp(8);
 
         tvTranscript = new TextView(this);
-        tvTranscript.setText("Transcription output appears here locally in real time (100% on-device, zero cloud upload).");
-        tvTranscript.setTextColor(Color.parseColor("#F1F5F9"));
-        tvTranscript.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        tvTranscript.setLineSpacing(dp(4), 1.0f);
+        tvTranscript.setText("Tap 'Sample (4.0s)' or 'Start Live Mic' to begin 100% on-device speech recognition...");
+        tvTranscript.setTextColor(COL_TEXT_MUTED);
+        tvTranscript.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        tvTranscript.setLineSpacing(dp(3), 1.0f);
+        tvTranscript.setTextIsSelectable(true);
         transcriptBox.addView(tvTranscript);
-        asrCard.addView(transcriptBox);
+        transcriptCard.addView(transcriptBox, tbLp);
 
-        body.addView(asrCard, cardMarginLp());
+        // Footer Status Strip inside Transcript Card
+        LinearLayout footerRow = new LinearLayout(this);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams frLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        frLp.topMargin = dp(8);
+
+        tvModeSubStatus = new TextView(this);
+        tvModeSubStatus.setText("Ready · 100% On-Device · Zero Cloud Upload");
+        tvModeSubStatus.setTextColor(COL_TEXT_SECONDARY);
+        tvModeSubStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tvModeSubStatus.setMaxLines(2);
+        tvModeSubStatus.setEllipsize(TextUtils.TruncateAt.END);
+        footerRow.addView(tvModeSubStatus, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        tvVadPill = new TextView(this);
+        tvVadPill.setText("VAD Standby");
+        tvVadPill.setTextColor(COL_TEXT_SECONDARY);
+        tvVadPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        tvVadPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvVadPill.setSingleLine(true);
+        tvVadPill.setPadding(dp(7), dp(3), dp(7), dp(3));
+        tvVadPill.setBackground(roundedBg(COL_CARD_ELEVATED, COL_CARD_BORDER, 99));
+        LinearLayout.LayoutParams vpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vpLp.leftMargin = dp(8);
+        footerRow.addView(tvVadPill, vpLp);
+
+        transcriptCard.addView(footerRow, frLp);
+        body.addView(transcriptCard);
 
         scroll.addView(body);
         outer.addView(scroll, new LinearLayout.LayoutParams(
@@ -488,518 +705,636 @@ public class MainActivity extends Activity {
                 topInset = insets.getSystemWindowInsetTop();
                 bottomInset = insets.getSystemWindowInsetBottom();
             }
-            topBar.setPadding(dp(14), dp(12) + topInset, dp(14), dp(12));
-            body.setPadding(dp(14), dp(12), dp(14), dp(24) + bottomInset);
+            topBar.setPadding(dp(14), dp(10) + topInset, dp(14), dp(10));
+            body.setPadding(dp(12), dp(10), dp(12), dp(20) + bottomInset);
             return insets;
         });
         outer.requestApplyInsets();
-
-        switchModeTab(0);
     }
 
     private LinearLayout makeCard() {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setPadding(dp(14), dp(12), dp(14), dp(12));
-        c.setBackground(roundedBg(Color.parseColor("#0F172A"), Color.parseColor("#1E293B"), 12));
+        c.setPadding(dp(11), dp(10), dp(11), dp(10));
+        c.setBackground(roundedBg(COL_CARD_BG, COL_CARD_BORDER, 11));
         return c;
     }
 
     private LinearLayout.LayoutParams cardMarginLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(12);
+        lp.bottomMargin = dp(9);
         return lp;
     }
 
     private LinearLayout.LayoutParams btnMarginLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = dp(7);
         return lp;
     }
 
-    private Button makeSmallTopBtn(String text, String strokeHex, String bgHex) {
+    private Button makeTopPillBtn(String text, int fgColor, int bgColor) {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextColor(Color.parseColor(strokeHex));
+        b.setTextColor(fgColor);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setSingleLine(true);
         b.setPadding(dp(10), 0, dp(10), 0);
-        b.setBackground(roundedBg(Color.parseColor(bgHex), Color.parseColor(strokeHex), 8));
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        b.setBackground(roundedBg(bgColor, COL_CARD_BORDER, 99));
         return b;
     }
 
-    private Button makeFullActionBtn(String text, String strokeHex, String bgHex) {
+    private Button makeSegmentBtn(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setSingleLine(true);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        return b;
+    }
+
+    private Button makeThreadBtn(String label, final int threads) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        b.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        b.setSingleLine(true);
+        b.setPadding(0, 0, 0, 0);
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        b.setOnClickListener(v -> selectThreadCount(threads));
+        return b;
+    }
+
+    private Button makeActionBtn(String text, int fgColor, int bgColor, int strokeColor) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(fgColor);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setSingleLine(true);
+        b.setPadding(dp(10), 0, dp(10), 0);
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        b.setBackground(roundedBg(bgColor, strokeColor, 8));
+        return b;
+    }
+
+    private Button makeMiniUtilityBtn(String text, int fgColor) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(fgColor);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setSingleLine(true);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        b.setBackground(roundedBg(COL_CARD_ELEVATED, COL_CARD_BORDER, 6));
+        return b;
+    }
+
+    private Button makeDialogActionBtn(String text, String strokeHex, String bgHex) {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
         b.setTextColor(Color.parseColor(strokeHex));
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setPadding(dp(10), 0, dp(10), 0);
+        b.setMinimumHeight(dp(40));
+        b.setMinHeight(dp(40));
+        b.setPadding(dp(12), dp(8), dp(12), dp(8));
         b.setBackground(roundedBg(Color.parseColor(bgHex), Color.parseColor(strokeHex), 8));
         return b;
     }
 
-    private LinearLayout makeMetricTile(
-            String label, String initVal, String sub, String accentHex,
-            TextView valueView, TextView subView) {
+    private MetricCardViews buildMetricCard(
+            String initTitle,
+            String initVal,
+            String initPrimary,
+            String initSystem,
+            int accentColor) {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setPadding(dp(11), dp(9), dp(11), dp(9));
-        tile.setBackground(roundedBg(Color.parseColor("#090E1A"), Color.parseColor("#1E293B"), 10));
+        tile.setPadding(dp(10), dp(9), dp(10), dp(9));
+        tile.setBackground(roundedBg(COL_CARD_BG, COL_CARD_BORDER, 10));
 
-        TextView tvLbl = new TextView(this);
-        tvLbl.setText(label);
-        tvLbl.setTextColor(Color.parseColor("#94A3B8"));
-        tvLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tile.addView(tvLbl);
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
 
-        valueView.setText(initVal);
-        valueView.setTextColor(Color.parseColor(accentHex));
-        valueView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f);
-        valueView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        valueView.setPadding(0, dp(2), 0, dp(2));
-        tile.addView(valueView);
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(initTitle);
+        tvTitle.setTextColor(COL_TEXT_SECONDARY);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        enableSingleLineAutoShrink(tvTitle, 8, 10);
+        header.addView(tvTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        subView.setText(sub);
-        subView.setTextColor(Color.parseColor("#64748B"));
-        subView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        tile.addView(subView);
-        return tile;
+        TextView tvBadge = new TextView(this);
+        tvBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        tvBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvBadge.setTextColor(accentColor);
+        tvBadge.setSingleLine(true);
+        tvBadge.setPadding(dp(5), dp(1), dp(5), dp(1));
+        tvBadge.setBackground(roundedBg(withAlpha(accentColor, 36), 0, 99));
+        tvBadge.setVisibility(View.GONE);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        badgeLp.leftMargin = dp(4);
+        badgeLp.rightMargin = dp(5);
+        header.addView(tvBadge, badgeLp);
+
+        View dot = new View(this);
+        dot.setBackground(roundedBg(accentColor, 0, 99));
+        header.addView(dot, new LinearLayout.LayoutParams(dp(6), dp(6)));
+        tile.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView tvValue = new TextView(this);
+        tvValue.setText(initVal);
+        tvValue.setTextColor(COL_TEXT_PRIMARY);
+        tvValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
+        tvValue.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvValue.setPadding(0, dp(3), 0, dp(2));
+        enableSingleLineAutoShrink(tvValue, 14, 19);
+        tile.addView(tvValue, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView tvPrimary = new TextView(this);
+        tvPrimary.setText(initPrimary);
+        tvPrimary.setTextColor(accentColor);
+        tvPrimary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        tvPrimary.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        enableSingleLineAutoShrink(tvPrimary, 8, 10);
+        tile.addView(tvPrimary, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(withAlpha(COL_CARD_BORDER, 170));
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        divLp.topMargin = dp(5);
+        divLp.bottomMargin = dp(4);
+        tile.addView(divider, divLp);
+
+        TextView tvSystem = new TextView(this);
+        tvSystem.setText(initSystem);
+        tvSystem.setTextColor(COL_TEXT_SECONDARY);
+        tvSystem.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        tvSystem.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
+        enableSingleLineAutoShrink(tvSystem, 8, 10);
+        tile.addView(tvSystem, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        return new MetricCardViews(tile, tvTitle, tvBadge, tvValue, tvPrimary, tvSystem, accentColor);
     }
 
-    private void switchModeTab(int tab) {
-        if (isMicRecording.get() || isSimStreaming.get()) {
-            stopStreamingSession();
+    // ==================== State Updates, Lock & Reset ====================
+
+    private void resetRunTelemetryForConfigChange() {
+        hudRtf = 0.0;
+        hudFirstTokenMs = 0.0;
+        hudDecodeMs = 0.0;
+        hudAudioSec = 0.0;
+        hudAsrCpuCurrentPct = 0.0;
+        hudAsrCpuAvgPct = 0.0;
+        hudAsrCpuPeakPct = 0.0;
+        hudAsrMemAvgMb = 0.0;
+        hudAsrMemPeakMb = 0.0;
+        hudHasRunStats = false;
+        hudVadSegments = 0;
+        lastRunWasFile = false;
+        lastRunSourceLabel = "Idle";
+        setVadPillState("VAD Standby", COL_TEXT_SECONDARY, COL_CARD_ELEVATED, COL_CARD_BORDER);
+    }
+
+    private void pollSystemTelemetryNow() {
+        boolean loaded = (engineHandle != 0L);
+        TelemetrySampler.SystemTelemetry st = telemetry.pollSystemTelemetry(this, loaded);
+        hudSysCores = st.logicalCores;
+        hudSysCpuMode = st.sysCpuMode;
+        hudSysCpuPct = st.sysCpuPct;
+        hudSysMemUsedGb = st.sysMemUsedGb;
+        hudSysMemTotalGb = st.sysMemTotalGb;
+        hudAsrMemCurrentMb = st.memory.asrMb;
+        hudUiShellMb = st.memory.uiShellMb;
+        if (!isMicRecording.get() && !isBusy.get()) {
+            hudAsrCpuCurrentPct = 0.0;
         }
-        activeTab = tab;
-        if (tab == 0) {
-            btnTabStream.setTextColor(Color.parseColor("#070B14"));
-            btnTabStream.setTypeface(Typeface.DEFAULT_BOLD);
-            btnTabStream.setBackground(roundedBg(Color.parseColor("#00E5A0"), Color.parseColor("#00E5A0"), 8));
-            btnTabOffline.setTextColor(Color.parseColor("#94A3B8"));
-            btnTabOffline.setTypeface(Typeface.DEFAULT);
-            btnTabOffline.setBackground(roundedBg(Color.parseColor("#131C31"), Color.parseColor("#1E293B"), 8));
-            panelStreamControls.setVisibility(View.VISIBLE);
-            panelOfflineControls.setVisibility(View.GONE);
+        refreshTelemetryHudUi();
+    }
+
+    private void refreshAllControlsUi() {
+        boolean locked = isConfigLocked();
+        boolean isZh = "zh".equals(selectedLang);
+        boolean zhInstalled = ModelRepository.isModelCompleteWithLicenses(this, ModelRepository.getModelDir(this, "zh"));
+        boolean enInstalled = ModelRepository.isModelCompleteWithLicenses(this, ModelRepository.getModelDir(this, "en"));
+        boolean activeInstalled = isZh ? zhInstalled : enInstalled;
+        boolean activeLoaded = (engineHandle != 0L && selectedLang.equals(loadedLang) && selectedThreads == loadedThreads);
+
+        // Top model status pill
+        if (activeLoaded) {
+            String tag = isZh ? "ZH 28M" : "EN 24M";
+            tvModelPill.setText(String.format(Locale.US, "● Ready · %s (%dT)", tag, loadedThreads));
+            tvModelPill.setTextColor(COL_OK_GREEN);
+            tvModelPill.setBackground(roundedBg(withAlpha(COL_OK_GREEN, 34), withAlpha(COL_OK_GREEN, 96), 99));
+        } else if (activeInstalled) {
+            tvModelPill.setText(isBusy.get() ? "● Loading Model..." : "● Installed (Standby)");
+            tvModelPill.setTextColor(COL_ACCENT_BLUE);
+            tvModelPill.setBackground(roundedBg(withAlpha(COL_ACCENT_BLUE, 34), withAlpha(COL_ACCENT_BLUE, 96), 99));
         } else {
-            btnTabOffline.setTextColor(Color.parseColor("#070B14"));
-            btnTabOffline.setTypeface(Typeface.DEFAULT_BOLD);
-            btnTabOffline.setBackground(roundedBg(Color.parseColor("#38BDF8"), Color.parseColor("#38BDF8"), 8));
-            btnTabStream.setTextColor(Color.parseColor("#94A3B8"));
-            btnTabStream.setTypeface(Typeface.DEFAULT);
-            btnTabStream.setBackground(roundedBg(Color.parseColor("#131C31"), Color.parseColor("#1E293B"), 8));
-            panelStreamControls.setVisibility(View.GONE);
-            panelOfflineControls.setVisibility(View.VISIBLE);
+            tvModelPill.setText("● Not Installed");
+            tvModelPill.setTextColor(COL_WARN_AMBER);
+            tvModelPill.setBackground(roundedBg(withAlpha(COL_WARN_AMBER, 34), withAlpha(COL_WARN_AMBER, 96), 99));
+        }
+
+        btnManageModels.setEnabled(!locked);
+        btnManageModels.setAlpha(locked ? 0.45f : 1.0f);
+
+        // Language selector buttons
+        styleLanguageBtn(btnLangZh, isZh, zhInstalled, locked);
+        styleLanguageBtn(btnLangEn, !isZh, enInstalled, locked);
+
+        // Mode tabs
+        styleModeBtn(btnTabStream, activeTab == 0, locked);
+        styleModeBtn(btnTabOffline, activeTab == 1, locked);
+        panelStreamControls.setVisibility(activeTab == 0 ? View.VISIBLE : View.GONE);
+        panelOfflineControls.setVisibility(activeTab == 1 ? View.VISIBLE : View.GONE);
+
+        // CPU Thread buttons + Option B Lock indicator
+        if (locked) {
+            tvCpuLockLabel.setText("🔒 Locked (Active Run):");
+            tvCpuLockLabel.setTextColor(COL_WARN_AMBER);
+        } else {
+            tvCpuLockLabel.setText("CPU Threads:");
+            tvCpuLockLabel.setTextColor(COL_TEXT_SECONDARY);
+        }
+        styleThreadBtn(btnThread1, selectedThreads == 1, locked);
+        styleThreadBtn(btnThread2, selectedThreads == 2, locked);
+        styleThreadBtn(btnThread4, selectedThreads == 4, locked);
+
+        // Action bar buttons
+        boolean rec = isMicRecording.get();
+        if (rec) {
+            btnMicToggle.setText("■ Stop Live Mic");
+            btnMicToggle.setTextColor(Color.WHITE);
+            btnMicToggle.setBackground(roundedBg(COL_DANGER_RED, COL_DANGER_RED, 8));
+            btnMicToggle.setEnabled(true);
+            btnMicToggle.setAlpha(1.0f);
+        } else {
+            btnMicToggle.setText("● Start Live Mic");
+            btnMicToggle.setTextColor(COL_BG_CANVAS);
+            btnMicToggle.setBackground(roundedBg(COL_ACCENT_CYAN, COL_ACCENT_CYAN, 8));
+            btnMicToggle.setEnabled(!isBusy.get());
+            btnMicToggle.setAlpha(isBusy.get() ? 0.45f : 1.0f);
+        }
+
+        boolean disableFileBtns = rec || isBusy.get();
+        setBtnEnabledDimmed(btnStreamSample, !disableFileBtns);
+        setBtnEnabledDimmed(btnStreamPickWav, !disableFileBtns);
+        setBtnEnabledDimmed(btnOfflineSample, !disableFileBtns);
+        setBtnEnabledDimmed(btnOfflinePickWav, !disableFileBtns);
+
+        // Transcript card empty-model state & Copy/Clear
+        tvSourceBadge.setText(lastRunSourceLabel);
+        boolean hasText = !rawTranscriptText.isEmpty();
+        setBtnEnabledDimmed(btnCopyTranscript, hasText);
+        setBtnEnabledDimmed(btnClearTranscript, hasText);
+
+        if (!activeInstalled && !hasText) {
+            emptyModelBanner.setVisibility(View.VISIBLE);
+            String fullId = isZh ? "VoxNexus-ASR-zh-28M-v1" : "VoxNexus-ASR-en-24M-v1";
+            String zipName = ModelRepository.getHfZipFileName(selectedLang);
+            tvEmptyModelTitle.setText("No " + fullId + " Weights Installed");
+            tvEmptyModelBody.setText("Ships zero bundled ASR weights. Import " + zipName
+                    + ", download with HF_TOKEN, or pick a local folder.");
+        } else {
+            emptyModelBanner.setVisibility(View.GONE);
+        }
+    }
+
+    private void setBtnEnabledDimmed(Button b, boolean enabled) {
+        b.setEnabled(enabled);
+        b.setAlpha(enabled ? 1.0f : 0.45f);
+    }
+
+    private void styleLanguageBtn(Button b, boolean selected, boolean installed, boolean locked) {
+        String base = (b == btnLangZh) ? "Chinese (ZH-28M)" : "English (EN-24M)";
+        b.setText((installed ? "● " : "○ ") + base);
+        b.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        b.setTextColor(selected ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY);
+        b.setBackground(roundedBg(
+                selected ? withAlpha(COL_ACCENT_BLUE, 68) : COL_CARD_ELEVATED,
+                selected ? COL_ACCENT_CYAN : COL_CARD_BORDER,
+                8));
+        b.setEnabled(!locked);
+        b.setAlpha(locked ? 0.48f : 1.0f);
+    }
+
+    private void styleModeBtn(Button b, boolean active, boolean locked) {
+        b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        b.setTextColor(active ? COL_ACCENT_CYAN : COL_TEXT_SECONDARY);
+        b.setBackground(roundedBg(
+                active ? withAlpha(COL_ACCENT_CYAN, 48) : COL_CARD_ELEVATED,
+                active ? COL_ACCENT_CYAN : COL_CARD_BORDER,
+                7));
+        b.setEnabled(!locked);
+        b.setAlpha(locked ? 0.48f : 1.0f);
+    }
+
+    private void styleThreadBtn(Button b, boolean active, boolean locked) {
+        b.setTextColor(active ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY);
+        b.setBackground(roundedBg(
+                active ? withAlpha(COL_ACCENT_BLUE, 80) : COL_CARD_ELEVATED,
+                active ? COL_ACCENT_BLUE : COL_CARD_BORDER,
+                6));
+        b.setEnabled(!locked);
+        b.setAlpha(locked ? 0.42f : 1.0f);
+    }
+
+    private void refreshTelemetryHudUi() {
+        if (cardRtf == null) return;
+        boolean rec = isMicRecording.get();
+        boolean activeInstalled = ModelRepository.isModelCompleteWithLicenses(
+                this, ModelRepository.getModelDir(this, selectedLang));
+
+        // 1. RTF Card
+        String rtfBadge = (hudRtf > 0.0001) ? String.format(Locale.US, "%.1fx RT", 1.0 / hudRtf) : null;
+        String rtfPrimary = (hudDecodeMs > 0.0)
+                ? String.format(Locale.US, "Compute %.1fms / %.1fs", hudDecodeMs, hudAudioSec)
+                : "ASR Compute / Audio";
+        String rtfSystem = String.format(Locale.US, "Cold Load: %.1f ms", lastColdLoadMs);
+        bindMetricCard(cardRtf, "RTF", rtfBadge,
+                String.format(Locale.US, "%.4f", hudRtf), rtfPrimary, rtfSystem);
+
+        // 2. Latency Card
+        String latTitle = (activeTab == 0) ? "FIRST TOKEN" : "DECODE LATENCY";
+        String latBadge = (activeTab == 0) ? "60ms" : "VAD";
+        double latVal = (activeTab == 0) ? Math.max(0.0, hudFirstTokenMs) : hudDecodeMs;
+        String latPrimary = (activeTab == 0)
+                ? String.format(Locale.US, "Total Compute: %.1f ms", hudDecodeMs)
+                : "VAD + Segment Decode";
+        String latSystem = String.format(Locale.US, "Silero VAD: %d seg", hudVadSegments);
+        bindMetricCard(cardLatency, latTitle, latBadge,
+                String.format(Locale.US, "%.1f ms", latVal), latPrimary, latSystem);
+
+        // 3. ASR Memory Card (isolated from UI shell & OS RAM)
+        String memBadge = rec ? "LIVE"
+                : (hudHasRunStats ? (lastRunWasFile ? "FILE AVG" : "MIC") : "IDLE");
+        double memHeadline = (hudHasRunStats && lastRunWasFile && !rec)
+                ? hudAsrMemAvgMb : hudAsrMemCurrentMb;
+        String memPrimary;
+        if (hudHasRunStats) {
+            memPrimary = String.format(Locale.US, "ASR Avg %.1f · Peak %.1f MB", hudAsrMemAvgMb, hudAsrMemPeakMb);
+        } else if (engineHandle != 0L && hudAsrMemCurrentMb > 0.1) {
+            memPrimary = "ASR Model Resident (Idle)";
+        } else if (activeInstalled) {
+            memPrimary = isBusy.get() ? "ASR Standby (Loading...)" : "ASR Standby (Ready)";
+        } else {
+            memPrimary = "No ASR Model Installed";
+        }
+        String memSystem = TelemetrySampler.formatSystemMemDetail(hudSysMemUsedGb, hudSysMemTotalGb, hudUiShellMb);
+        bindMetricCard(cardMemory, "ASR MEMORY", memBadge,
+                String.format(Locale.US, "%.1f MB", memHeadline), memPrimary, memSystem);
+
+        // 4. ASR CPU Load Card (0..100% normalized by logical cores)
+        String cpuBadge = rec ? ("LIVE " + selectedThreads + "T")
+                : (hudHasRunStats && lastRunWasFile ? ("AVG " + selectedThreads + "T") : (selectedThreads + "T"));
+        double cpuHeadline = rec ? hudAsrCpuCurrentPct
+                : ((hudHasRunStats && lastRunWasFile) ? hudAsrCpuAvgPct : 0.0);
+        String cpuPrimary = hudHasRunStats
+                ? String.format(Locale.US, "ASR Avg %.1f%% · Peak %.1f%%", hudAsrCpuAvgPct, hudAsrCpuPeakPct)
+                : String.format(Locale.US, "ASR Idle (%d-Thread Engine)", selectedThreads);
+        String cpuSystem = TelemetrySampler.formatSystemCpuDetail(hudSysCpuMode, hudSysCpuPct, hudSysCores);
+        bindMetricCard(cardCpu, "ASR CPU LOAD", cpuBadge,
+                String.format(Locale.US, "%.1f %%", cpuHeadline), cpuPrimary, cpuSystem);
+    }
+
+    private void bindMetricCard(
+            MetricCardViews c,
+            String title,
+            String badge,
+            String value,
+            String primaryDetail,
+            String systemDetail) {
+        c.tvTitle.setText(title);
+        if (badge != null && !badge.isEmpty()) {
+            c.tvBadge.setText(badge);
+            c.tvBadge.setVisibility(View.VISIBLE);
+        } else {
+            c.tvBadge.setVisibility(View.GONE);
+        }
+        c.tvValue.setText(value);
+        c.tvPrimaryDetail.setText(primaryDetail);
+        c.tvSystemDetail.setText(systemDetail);
+    }
+
+    private void setVadPillState(String label, int fgColor, int bgColor, int strokeColor) {
+        tvVadPill.setText(label);
+        tvVadPill.setTextColor(fgColor);
+        tvVadPill.setBackground(roundedBg(bgColor, strokeColor, 99));
+    }
+
+    private void setTranscriptDisplay(String text, boolean isPlaceholder) {
+        if (isPlaceholder) {
+            rawTranscriptText = "";
+            tvTranscript.setText(text);
+            tvTranscript.setTextColor(COL_TEXT_MUTED);
+        } else {
+            rawTranscriptText = text != null ? text : "";
+            tvTranscript.setText(rawTranscriptText);
+            tvTranscript.setTextColor(COL_TEXT_PRIMARY);
+        }
+        refreshAllControlsUi();
+    }
+
+    private void copyTranscriptToClipboard() {
+        if (rawTranscriptText.isEmpty()) return;
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("VoxNexus ASR Transcript", rawTranscriptText));
+            Toast.makeText(this, "Transcript copied to clipboard.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void clearTranscript() {
+        setTranscriptDisplay("Tap 'Sample (4.0s)' or 'Start Live Mic' to begin 100% on-device speech recognition...", true);
+        tvModeSubStatus.setText("Transcript cleared.");
+    }
+
+    // ==================== User Control Actions (Option B Locked While Active) ====================
+
+    private void selectThreadCount(int threads) {
+        if (isConfigLocked() || threads == selectedThreads) return;
+        selectedThreads = threads;
+        resetRunTelemetryForConfigChange();
+        refreshAllControlsUi();
+        refreshTelemetryHudUi();
+
+        File dir = ModelRepository.getModelDir(this, selectedLang);
+        if (ModelRepository.isModelCompleteWithLicenses(this, dir)) {
+            loadSelectedModelAsync(true, null);
         }
     }
 
     private void selectLanguage(String lang) {
-        if (lang.equals(selectedLang)) return;
-        stopStreamingSession();
+        if (isConfigLocked() || lang.equals(selectedLang)) return;
         selectedLang = lang;
-        updateLanguageSelectionUi(true);
+        resetRunTelemetryForConfigChange();
+        refreshAllControlsUi();
+        refreshTelemetryHudUi();
+
+        File dir = ModelRepository.getModelDir(this, selectedLang);
+        if (ModelRepository.isModelCompleteWithLicenses(this, dir)) {
+            loadSelectedModelAsync(false, null);
+        } else {
+            unloadEngineAsync(() -> tvModeSubStatus.setText(
+                    ModelRepository.getModelDisplayName(selectedLang) + " is not installed yet. Tap 'Manage Models'."));
+        }
     }
 
-    private void updateLanguageSelectionUi(boolean triggerAutoLoad) {
-        boolean isZh = "zh".equals(selectedLang);
-        btnLangZh.setTextColor(Color.parseColor(isZh ? "#070B14" : "#94A3B8"));
-        btnLangZh.setTypeface(isZh ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        btnLangZh.setBackground(roundedBg(
-                Color.parseColor(isZh ? "#00E5A0" : "#131C31"),
-                Color.parseColor(isZh ? "#00E5A0" : "#1E293B"), 8));
-
-        btnLangEn.setTextColor(Color.parseColor(!isZh ? "#070B14" : "#94A3B8"));
-        btnLangEn.setTypeface(!isZh ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        btnLangEn.setBackground(roundedBg(
-                Color.parseColor(!isZh ? "#00E5A0" : "#131C31"),
-                Color.parseColor(!isZh ? "#00E5A0" : "#1E293B"), 8));
-
-        String zipName = ModelRepository.getHfZipFileName(selectedLang);
-        btnHfGate.setText("1. Open Hugging Face (Download " + zipName + ")");
-        tvModelDirStatus.setText(ModelRepository.describeModelDirStatus(this, selectedLang));
-
-        boolean currentlyLoaded = engineHandle != 0L && selectedLang.equals(loadedLang);
-        if (currentlyLoaded) {
-            tvModelBadge.setText(String.format(Locale.US, "Loaded · %.0f ms", lastColdLoadMs));
-            tvModelBadge.setTextColor(Color.parseColor("#00E5A0"));
-            tvModelBadge.setBackground(roundedBg(Color.parseColor("#07281E"), Color.parseColor("#00E5A0"), 99));
-        } else if (ModelRepository.isModelCompleteWithLicenses(this, ModelRepository.getModelDir(this, selectedLang))) {
-            tvModelBadge.setText("Ready Locally");
-            tvModelBadge.setTextColor(Color.parseColor("#38BDF8"));
-            tvModelBadge.setBackground(roundedBg(Color.parseColor("#0B243C"), Color.parseColor("#38BDF8"), 99));
-            if (triggerAutoLoad) {
-                maybeAutoLoadSelectedModel();
-            }
-        } else {
-            tvModelBadge.setText("Weights Required");
-            tvModelBadge.setTextColor(Color.parseColor("#FBBF24"));
-            tvModelBadge.setBackground(roundedBg(Color.parseColor("#2B2108"), Color.parseColor("#FBBF24"), 99));
-        }
+    private void switchModeTab(int tab) {
+        if (isConfigLocked() || tab == activeTab) return;
+        activeTab = tab;
+        resetRunTelemetryForConfigChange();
+        refreshAllControlsUi();
+        refreshTelemetryHudUi();
     }
 
     private void maybeAutoLoadSelectedModel() {
         File dir = ModelRepository.getModelDir(this, selectedLang);
         if (ModelRepository.isModelCompleteWithLicenses(this, dir)) {
-            loadSelectedModelAsync(null);
+            loadSelectedModelAsync(false, null);
         }
     }
 
-    private int defaultInferenceThreads() {
-        int cores = telemetry.getNumCores();
-        if (cores <= 4) return Math.max(2, cores);
-        return 2;
-    }
-
-    private void loadSelectedModelAsync(Runnable onLoadedCallback) {
-        final String targetLang = selectedLang;
-        final File modelDir = ModelRepository.getModelDir(this, targetLang);
-        if (!ModelRepository.isModelCompleteWithLicenses(this, modelDir)) {
-            tvModelDirStatus.setText(ModelRepository.describeModelDirStatus(this, targetLang));
-            Toast.makeText(this, "Please download the model via Hugging Face or import it locally first.", Toast.LENGTH_LONG).show();
-            return;
-        }
-
-        tvModelBadge.setText("Loading...");
-        tvModeSubStatus.setText("Loading " + ModelRepository.getModelDisplayName(targetLang) + " via VoxNexus-sherpa-mnn...");
-
-        final int threads = defaultInferenceThreads();
+    private void unloadEngineAsync(Runnable onDone) {
+        if (isMicRecording.get()) return;
+        isBusy.set(true);
+        refreshAllControlsUi();
         workerPool.execute(() -> {
+            joinMicThreadQuietly();
             long prev = engineHandle;
             engineHandle = 0L;
             loadedLang = null;
+            loadedThreads = 0;
+            lastColdLoadMs = 0.0;
             if (prev != 0L) {
                 VoxNexusAsrBridge.nativeDestroyEngine(prev);
             }
-            String vadPath = (unpackedVadFile != null && unpackedVadFile.isFile())
-                    ? unpackedVadFile.getAbsolutePath() : "";
-            long h = VoxNexusAsrBridge.nativeCreateEngine(modelDir.getAbsolutePath(), vadPath, threads);
-            double loadMs = (h != 0L) ? VoxNexusAsrBridge.nativeGetLastLoadMs(h) : -1.0;
-            engineHandle = h;
-            if (h != 0L) {
-                loadedLang = targetLang;
-                lastColdLoadMs = loadMs;
-            }
-            double pss = TelemetrySampler.readProcessPssMb();
+            telemetry.refreshBaselineOnUnload();
             uiHandler.post(() -> {
-                updateLanguageSelectionUi(false);
-                tvMetricPss.setText(String.format(Locale.US, "%.1f MB", pss));
-                if (h != 0L) {
-                    tvModeSubStatus.setText(String.format(Locale.US,
-                            "Ready: %s loaded (%.1f ms, %d threads, Silero VAD active)",
-                            ModelRepository.getModelDisplayName(targetLang), loadMs, threads));
-                    if (onLoadedCallback != null) onLoadedCallback.run();
-                } else {
-                    tvModeSubStatus.setText("Model load failed. Please verify model files are intact.");
-                }
+                isBusy.set(false);
+                resetRunTelemetryForConfigChange();
+                pollSystemTelemetryNow();
+                refreshAllControlsUi();
+                if (onDone != null) onDone.run();
             });
         });
     }
 
-    // ==================== First-Launch Registration Notice Dialog (#3a) ====================
-
-    private void showRegistrationNoticeDialog() {
-        Dialog dlg = new Dialog(this);
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        dlg.setCancelable(false);
-        if (dlg.getWindow() != null) {
-            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        }
-
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(18), dp(20), dp(18));
-        box.setBackground(roundedBg(Color.parseColor("#0F172A"), Color.parseColor("#334155"), 14));
-
-        TextView tvHead = new TextView(this);
-        tvHead.setText("Usage & Commercial Registration Notice");
-        tvHead.setTextColor(Color.parseColor("#00E5A0"));
-        tvHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        tvHead.setTypeface(Typeface.DEFAULT_BOLD);
-        box.addView(tvHead);
-
-        TextView tvMsg = new TextView(this);
-        tvMsg.setText(
-                "Free for evaluation. For commercial use, please register on our official website "
-                + "(or check commercial use on the Hugging Face gated model form).");
-        tvMsg.setTextColor(Color.parseColor("#E2E8F0"));
-        tvMsg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        tvMsg.setLineSpacing(dp(3), 1.0f);
-        tvMsg.setPadding(0, dp(12), 0, dp(14));
-        box.addView(tvMsg);
-
-        Button btnReg = makeFullActionBtn("Official Commercial Registration (voxnexus.ai)", "#00E5A0", "#07281E");
-        btnReg.setOnClickListener(v -> openUrl(ModelRepository.URL_COMMERCIAL_REGISTER));
-        box.addView(btnReg, btnMarginLp());
-
-        Button btnHf = makeFullActionBtn("Get Models on Hugging Face", "#38BDF8", "#0B243C");
-        btnHf.setOnClickListener(v -> openUrl(ModelRepository.URL_HF_ORG));
-        box.addView(btnHf, btnMarginLp());
-
-        Button btnAck = makeFullActionBtn("I Understand, Continue", "#F8FAFC", "#1E293B");
-        btnAck.setOnClickListener(v -> {
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putBoolean(KEY_NOTICE_ACK, true)
-                    .apply();
-            dlg.dismiss();
-        });
-        box.addView(btnAck, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
-
-        dlg.setContentView(box);
-        dlg.show();
-        if (dlg.getWindow() != null) {
-            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
-            dlg.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-    }
-
-    // ==================== HF Token Download Dialog (#3b Action 2) ====================
-
-    private void showHfTokenDownloadDialog() {
-        Dialog dlg = new Dialog(this);
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        if (dlg.getWindow() != null) {
-            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        }
-
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(16), dp(18), dp(16));
-        box.setBackground(roundedBg(Color.parseColor("#0F172A"), Color.parseColor("#334155"), 14));
-
+    private void loadSelectedModelAsync(boolean forceReload, Runnable onLoadedCallback) {
+        if (isMicRecording.get()) return;
         final String targetLang = selectedLang;
-        final String modelName = ModelRepository.getModelDisplayName(targetLang);
-
-        TextView tvHead = new TextView(this);
-        tvHead.setText("Download Gated Model · " + modelName);
-        tvHead.setTextColor(Color.parseColor("#00E5A0"));
-        tvHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        tvHead.setTypeface(Typeface.DEFAULT_BOLD);
-        box.addView(tvHead);
-
-        TextView tvHint = new TextView(this);
-        tvHint.setText("No token? Tap Cancel -> '1. Open Hugging Face' to download "
-                + ModelRepository.getHfZipFileName(targetLang)
-                + " directly in your browser, then tap 'Import ZIP / Folder / Files'.\n\n"
-                + "Or enter a personal read-only token (hf_...) for 1-step in-app download:");
-        tvHint.setTextColor(Color.parseColor("#CBD5E1"));
-        tvHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tvHint.setPadding(0, dp(8), 0, dp(10));
-        box.addView(tvHint);
-
-        SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        EditText etToken = new EditText(this);
-        etToken.setHint("hf_xxxxxxxxxxxxxxxxxxxxxxxx");
-        etToken.setHintTextColor(Color.parseColor("#475569"));
-        etToken.setTextColor(Color.parseColor("#F8FAFC"));
-        etToken.setText(sp.getString(KEY_SAVED_HF_TOKEN, ""));
-        etToken.setSingleLine(true);
-        etToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        etToken.setPadding(dp(12), dp(10), dp(12), dp(10));
-        etToken.setBackground(roundedBg(Color.parseColor("#090E1A"), Color.parseColor("#334155"), 8));
-        box.addView(etToken);
-
-        ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        pb.setMax(100);
-        pb.setProgress(0);
-        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(12));
-        pbLp.topMargin = dp(12);
-        box.addView(pb, pbLp);
-
-        TextView tvProg = new TextView(this);
-        tvProg.setText("Ready (direct HTTPS from huggingface.co/voxnexusai/" + modelName + ")");
-        tvProg.setTextColor(Color.parseColor("#94A3B8"));
-        tvProg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tvProg.setPadding(0, dp(6), 0, dp(12));
-        box.addView(tvProg);
-
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-
-        Button btnCancel = makeFullActionBtn("Cancel", "#94A3B8", "#1E293B");
-        btnCancel.setOnClickListener(v -> dlg.dismiss());
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(40), 0.8f);
-        clp.rightMargin = dp(8);
-        btnRow.addView(btnCancel, clp);
-
-        Button btnStart = makeFullActionBtn("Download", "#00E5A0", "#07281E");
-        btnRow.addView(btnStart, new LinearLayout.LayoutParams(0, dp(40), 1.2f));
-        box.addView(btnRow);
-
-        btnStart.setOnClickListener(v -> {
-            final String token = etToken.getText().toString().trim();
-            if (token.isEmpty()) {
-                tvProg.setTextColor(Color.parseColor("#F87171"));
-                tvProg.setText("Please enter your Hugging Face token (starts with hf_).");
-                return;
-            }
-            sp.edit().putString(KEY_SAVED_HF_TOKEN, token).apply();
-            btnStart.setEnabled(false);
-            btnCancel.setEnabled(false);
-            tvProg.setTextColor(Color.parseColor("#38BDF8"));
-            tvProg.setText("Connecting to Hugging Face...");
-
-            new Thread(() -> {
-                try {
-                    ModelRepository.downloadFromHuggingFace(
-                            MainActivity.this,
-                            targetLang,
-                            token,
-                            (file, idx, total, read, len) -> uiHandler.post(() -> {
-                                int filePct = (len > 0) ? (int) ((read * 100L) / len) : 50;
-                                int overall = ((idx - 1) * 100 + filePct) / total;
-                                pb.setProgress(Math.min(100, overall));
-                                tvProg.setText(String.format(Locale.US,
-                                        "Downloading [%d/%d] %s (%.2f MB)",
-                                        idx, total, file, read / (1024.0 * 1024.0)));
-                            }));
-                    uiHandler.post(() -> {
-                        dlg.dismiss();
-                        updateLanguageSelectionUi(false);
-                        loadSelectedModelAsync(() -> Toast.makeText(
-                                MainActivity.this, modelName + " downloaded and loaded!", Toast.LENGTH_SHORT).show());
-                    });
-                } catch (Throwable ex) {
-                    uiHandler.post(() -> {
-                        btnStart.setEnabled(true);
-                        btnCancel.setEnabled(true);
-                        tvProg.setTextColor(Color.parseColor("#F87171"));
-                        tvProg.setText(ex.getMessage());
-                    });
-                }
-            }, "hf-model-downloader").start();
-        });
-
-        dlg.setContentView(box);
-        dlg.show();
-        if (dlg.getWindow() != null) {
-            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
-            dlg.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-    }
-
-    // ==================== Offline ZIP / Directory / Loose Files Import (#3b Action 3) ====================
-
-    private void showOfflineImportDialog() {
-        Dialog dlg = new Dialog(this);
-        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        if (dlg.getWindow() != null) {
-            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        }
-
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(16), dp(18), dp(16));
-        box.setBackground(roundedBg(Color.parseColor("#0F172A"), Color.parseColor("#334155"), 14));
-
-        final String modelName = ModelRepository.getModelDisplayName(selectedLang);
-        final String zipName = ModelRepository.getHfZipFileName(selectedLang);
-        final File appModelDir = ModelRepository.getModelDir(this, selectedLang);
-
-        TextView tvHead = new TextView(this);
-        tvHead.setText("Import Local Model · " + modelName);
-        tvHead.setTextColor(Color.parseColor("#FBBF24"));
-        tvHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        tvHead.setTypeface(Typeface.DEFAULT_BOLD);
-        box.addView(tvHead);
-
-        TextView tvGuide = new TextView(this);
-        tvGuide.setText("Recommended: Download " + zipName
-                + " from Hugging Face in your browser, then choose Option 1.\n"
-                + "Already have unzipped .mnn files? Choose Option 2 (Folder) or Option 3 (Loose Files in Downloads — long-press to multi-select all 4 files).");
-        tvGuide.setTextColor(Color.parseColor("#CBD5E1"));
-        tvGuide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tvGuide.setLineSpacing(dp(2), 1.0f);
-        tvGuide.setPadding(0, dp(8), 0, dp(12));
-        box.addView(tvGuide);
-
-        Button btnPickZip = makeFullActionBtn(
-                "1. Select .zip Archive (" + zipName + ")",
-                "#00E5A0", "#07281E");
-        btnPickZip.setOnClickListener(v -> {
-            dlg.dismiss();
-            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            pick.addCategory(Intent.CATEGORY_OPENABLE);
-            pick.setType("*/*");
-            pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
-                    "application/zip", "application/x-zip-compressed", "application/octet-stream"
-            });
-            startActivityForResult(pick, REQ_IMPORT_MODEL_ZIP);
-        });
-        box.addView(btnPickZip, btnMarginLp());
-
-        Button btnPickFolder = makeFullActionBtn(
-                "2. Select Model Folder (Subfolder Picker)",
-                "#38BDF8", "#0B243C");
-        btnPickFolder.setOnClickListener(v -> {
-            dlg.dismiss();
-            try {
-                Intent tree = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-                tree.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                startActivityForResult(tree, REQ_IMPORT_MODEL_DIR);
-            } catch (Throwable t) {
-                Toast.makeText(this, "Folder picker unavailable on this ROM; please use Option 1 (.zip) or Option 3 (Loose Files).", Toast.LENGTH_LONG).show();
-            }
-        });
-        box.addView(btnPickFolder, btnMarginLp());
-
-        Button btnPickLoose = makeFullActionBtn(
-                "3. Select Loose Files (.mnn + tokens.txt)",
-                "#FBBF24", "#2B2108");
-        btnPickLoose.setOnClickListener(v -> {
-            dlg.dismiss();
-            Toast.makeText(this, "Long-press files to select encoder.mnn, decoder.mnn, joiner.mnn, and tokens.txt together.", Toast.LENGTH_LONG).show();
-            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            pick.addCategory(Intent.CATEGORY_OPENABLE);
-            pick.setType("*/*");
-            pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-            startActivityForResult(pick, REQ_IMPORT_LOOSE_FILES);
-        });
-        box.addView(btnPickLoose, btnMarginLp());
-
-        Button btnScanAppDir = makeFullActionBtn(
-                "4. Scan App Model Dir & Load (adb push)",
-                "#CBD5E1", "#1E293B");
-        btnScanAppDir.setOnClickListener(v -> {
-            dlg.dismiss();
-            updateLanguageSelectionUi(false);
-            loadSelectedModelAsync(null);
-        });
-        box.addView(btnScanAppDir, btnMarginLp());
-
-        TextView tvDirFoot = new TextView(this);
-        tvDirFoot.setText("App dir: " + appModelDir.getAbsolutePath());
-        tvDirFoot.setTextColor(Color.parseColor("#64748B"));
-        tvDirFoot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        tvDirFoot.setPadding(0, dp(2), 0, dp(10));
-        box.addView(tvDirFoot);
-
-        Button btnCancel = makeFullActionBtn("Cancel", "#94A3B8", "#131C31");
-        btnCancel.setOnClickListener(v -> dlg.dismiss());
-        box.addView(btnCancel, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
-
-        dlg.setContentView(box);
-        dlg.show();
-        if (dlg.getWindow() != null) {
-            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
-            dlg.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
-    }
-
-    // ==================== Tab 1: Live Streaming Mic + Silero VAD ====================
-
-    private void toggleLiveMicrophone() {
-        if (isMicRecording.get() || isSimStreaming.get()) {
-            stopStreamingSession();
+        final int targetThreads = selectedThreads;
+        final File modelDir = ModelRepository.getModelDir(this, targetLang);
+        if (!ModelRepository.isModelCompleteWithLicenses(this, modelDir)) {
+            refreshAllControlsUi();
+            Toast.makeText(this, "Please import or download " + ModelRepository.getModelDisplayName(targetLang) + " first.", Toast.LENGTH_LONG).show();
             return;
         }
-        if (!ensureModelLoadedForAction()) return;
+
+        if (!forceReload
+                && engineHandle != 0L
+                && targetLang.equals(loadedLang)
+                && targetThreads == loadedThreads) {
+            refreshAllControlsUi();
+            if (onLoadedCallback != null) onLoadedCallback.run();
+            return;
+        }
+
+        isBusy.set(true);
+        refreshAllControlsUi();
+        refreshTelemetryHudUi();
+        tvModeSubStatus.setText(String.format(Locale.US,
+                "Loading %s (%dT) via VoxNexus-sherpa-mnn...",
+                ModelRepository.getModelDisplayName(targetLang), targetThreads));
+
+        workerPool.execute(() -> {
+            joinMicThreadQuietly();
+            long prev = engineHandle;
+            engineHandle = 0L;
+            loadedLang = null;
+            loadedThreads = 0;
+            if (prev != 0L) {
+                VoxNexusAsrBridge.nativeDestroyEngine(prev);
+            }
+            telemetry.recordUiBaselineIfUnloaded(false);
+
+            String vadPath = (unpackedVadFile != null && unpackedVadFile.isFile())
+                    ? unpackedVadFile.getAbsolutePath() : "";
+            long h = VoxNexusAsrBridge.nativeCreateEngine(modelDir.getAbsolutePath(), vadPath, targetThreads);
+            double loadMs = (h != 0L) ? VoxNexusAsrBridge.nativeGetLastLoadMs(h) : 0.0;
+            if (h != 0L) {
+                engineHandle = h;
+                loadedLang = targetLang;
+                loadedThreads = targetThreads;
+                lastColdLoadMs = loadMs;
+                TelemetrySampler.MemoryBreakdown mb = telemetry.currentMemoryBreakdown(true);
+                VoxNexusAsrBridge.nativeSetMemoryBaseline(h, mb.asrMb, mb.currentRssMb);
+            }
+
+            uiHandler.post(() -> {
+                isBusy.set(false);
+                pollSystemTelemetryNow();
+                refreshAllControlsUi();
+                if (h != 0L) {
+                    tvModeSubStatus.setText(String.format(Locale.US,
+                            "Loaded %s (%dT) in %.1f ms · Silero VAD ready.",
+                            ModelRepository.getModelDisplayName(targetLang), targetThreads, loadMs));
+                    if (onLoadedCallback != null) onLoadedCallback.run();
+                } else {
+                    tvModeSubStatus.setText("Model load failed. Verify .mnn files via Manage Models.");
+                }
+            });
+        });
+    }
+
+    private boolean ensureModelReadyOrTriggerLoad(Runnable actionWhenLoaded) {
+        if (engineHandle != 0L && selectedLang.equals(loadedLang) && selectedThreads == loadedThreads) {
+            return true;
+        }
+        File dir = ModelRepository.getModelDir(this, selectedLang);
+        if (ModelRepository.isModelCompleteWithLicenses(this, dir)) {
+            loadSelectedModelAsync(false, actionWhenLoaded);
+        } else {
+            showModelManagerDialog();
+        }
+        return false;
+    }
+
+    // ==================== Live Microphone Streaming (60 ms Real-Time Chunks) ====================
+
+    private void toggleLiveMicrophone() {
+        if (isMicRecording.get()) {
+            stopLiveMicrophone();
+            return;
+        }
+        if (isBusy.get()) return;
+        if (!ensureModelReadyOrTriggerLoad(this::toggleLiveMicrophone)) return;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1011,7 +1346,7 @@ public class MainActivity extends Activity {
 
     private void startLiveMicCapture() {
         final long handle = engineHandle;
-        if (handle == 0L) return;
+        if (handle == 0L || isMicRecording.get() || isBusy.get()) return;
 
         final int sampleRate = 16000;
         final int chunkSamples = 960; // 60 ms streaming chunks
@@ -1035,160 +1370,235 @@ public class MainActivity extends Activity {
 
         if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
             recorder.release();
-            Toast.makeText(this, "Microphone init failed on this device. Try 'Stream 4s Sample'.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Microphone unavailable on this device. Try 'Sample (4.0s)'.", Toast.LENGTH_LONG).show();
             return;
         }
 
-        isMicRecording.set(true);
-        btnMicToggle.setText("■ Stop Live Mic");
-        btnMicToggle.setTextColor(Color.parseColor("#F87171"));
-        btnMicToggle.setBackground(roundedBg(Color.parseColor("#351014"), Color.parseColor("#F87171"), 8));
-        tvModeSubStatus.setText("Capturing 16 kHz mono audio · Silero VAD endpointing & streaming decode active...");
-        tvTranscript.setText("");
+        TelemetrySampler.MemoryBreakdown startMem = telemetry.currentMemoryBreakdown(true);
+        VoxNexusAsrBridge.nativeSetMemoryBaseline(handle, startMem.asrMb, startMem.currentRssMb);
 
-        micThread = new Thread(() -> {
+        isMicRecording.set(true);
+        lastRunWasFile = false;
+        lastRunSourceLabel = "Live Mic (16 kHz)";
+        setTranscriptDisplay("", false);
+        refreshAllControlsUi();
+        refreshTelemetryHudUi();
+        tvModeSubStatus.setText("Listening on Live Microphone (16 kHz · 60 ms chunks · controls locked) ...");
+
+        Thread t = new Thread(() -> {
             short[] pcm = new short[chunkSamples];
-            double[] metrics = new double[6];
-            VoxNexusAsrBridge.nativeStartStream(handle);
-            telemetry.sampleRollingCpuPercent();
+            double[] metrics = new double[11];
+            int chunkCounter = 0;
+            String lastPostedText = "";
+            VoxNexusAsrBridge.nativeStartStreamMode(handle, true);
             try {
                 recorder.startRecording();
                 while (isMicRecording.get() && engineHandle == handle) {
                     int n = recorder.read(pcm, 0, chunkSamples);
                     if (n > 0) {
                         String txt = VoxNexusAsrBridge.nativeAcceptStreamChunk(handle, pcm, n, metrics);
-                        double rtf = metrics[0];
-                        double ttft = metrics[1];
-                        boolean vadActive = metrics[4] > 0.5;
-                        uiHandler.post(() -> updateStreamingHud(txt, rtf, ttft, vadActive, false));
+                        chunkCounter++;
+                        boolean textChanged = !txt.equals(lastPostedText);
+                        if (textChanged || (chunkCounter % 4 == 0)) {
+                            lastPostedText = txt;
+                            final double rtf = metrics[0];
+                            final double ttft = metrics[1];
+                            final double compMs = metrics[2];
+                            final double audMs = metrics[3];
+                            final boolean vadOn = metrics[4] > 0.5;
+                            final int eps = (int) Math.round(metrics[5]);
+                            final double cpuCur = metrics[6];
+                            final double cpuAvg = metrics[7];
+                            final double cpuPeak = metrics[8];
+                            final double memAvg = metrics[9];
+                            final double memPeak = metrics[10];
+                            uiHandler.post(() -> applyStreamingStepUi(
+                                    txt, rtf, ttft, compMs, audMs, vadOn, eps,
+                                    cpuCur, cpuAvg, cpuPeak, memAvg, memPeak, false, false));
+                        }
                     }
                 }
-            } catch (Throwable t) {
-                Log.e(TAG, "Error during AudioRecord streaming", t);
+            } catch (Throwable ex) {
+                Log.e(TAG, "Error during AudioRecord streaming", ex);
             } finally {
                 try {
                     recorder.stop();
                 } catch (Throwable ignored) {
                 }
                 recorder.release();
-                String finalTxt = VoxNexusAsrBridge.nativeFinishStream(handle, metrics);
-                double rtf = metrics[0];
-                double ttft = metrics[1];
+                String finalTxt = "";
+                if (engineHandle == handle) {
+                    finalTxt = VoxNexusAsrBridge.nativeFinishStream(handle, metrics);
+                }
+                final String doneTxt = finalTxt;
+                final double rtf = metrics[0];
+                final double ttft = metrics[1];
+                final double compMs = metrics[2];
+                final double audMs = metrics[3];
+                final int eps = (int) Math.round(metrics[5]);
+                final double cpuAvg = metrics[7];
+                final double cpuPeak = metrics[8];
+                final double memAvg = metrics[9];
+                final double memPeak = metrics[10];
                 uiHandler.post(() -> {
                     isMicRecording.set(false);
-                    resetStreamButtonsUi();
-                    updateStreamingHud(finalTxt, rtf, ttft, false, true);
+                    micThread = null;
+                    applyStreamingStepUi(
+                            doneTxt, rtf, ttft, compMs, audMs, false, eps,
+                            0.0, cpuAvg, cpuPeak, memAvg, memPeak, false, true);
+                    pollSystemTelemetryNow();
+                    refreshAllControlsUi();
                 });
             }
         }, "voxnexus-mic-stream");
-        micThread.start();
+        micThread = t;
+        t.start();
     }
 
-    private void runSimulatedStreamingSample() {
-        if (isMicRecording.get() || isSimStreaming.get()) {
-            stopStreamingSession();
-            return;
-        }
-        if (!ensureModelLoadedForAction()) return;
+    private void stopLiveMicrophone() {
+        isMicRecording.set(false);
+    }
 
+    // ==================== Streaming WAV & Offline WAV File Runs ====================
+
+    private void runStreamingSample() {
+        if (isConfigLocked()) return;
+        if (!ensureModelReadyOrTriggerLoad(this::runStreamingSample)) return;
+        try {
+            File sampleFile = ModelRepository.getSampleWavFile(this, loadedLang);
+            executeStreamingWavFile(sampleFile, sampleFile.getName());
+        } catch (Throwable t) {
+            Toast.makeText(this, "Failed reading sample WAV: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void executeStreamingWavFile(File wavFile, String sourceName) {
         final long handle = engineHandle;
-        final String lang = loadedLang;
-        isSimStreaming.set(true);
-        btnStreamSample.setText("■ Stop Stream");
-        tvTranscript.setText("");
-        tvModeSubStatus.setText("Streaming built-in 4s sample in 60 ms real-time chunks with Silero VAD...");
+        if (handle == 0L || isConfigLocked()) return;
+
+        isBusy.set(true);
+        lastRunWasFile = true;
+        lastRunSourceLabel = sourceName.replace(".wav", "");
+        setTranscriptDisplay("", false);
+        refreshAllControlsUi();
+        setVadPillState("VAD Streaming", COL_ACCENT_CYAN, withAlpha(COL_ACCENT_CYAN, 34), COL_ACCENT_CYAN);
+        tvModeSubStatus.setText("Streaming " + sourceName + " in 60 ms chunks ...");
 
         workerPool.execute(() -> {
-            double[] metrics = new double[6];
+            double[] metrics = new double[11];
             try {
-                File sampleFile = ModelRepository.getSampleWavFile(this, lang);
-                short[] allPcm = ModelRepository.readMono16kWavPcm16(sampleFile);
-                VoxNexusAsrBridge.nativeStartStream(handle);
-                telemetry.beginInferenceWindow();
-                final int step = 960; // 60 ms
+                short[] allPcm = ModelRepository.readMono16kWavPcm16(wavFile);
+                TelemetrySampler.MemoryBreakdown startMem = telemetry.currentMemoryBreakdown(true);
+                VoxNexusAsrBridge.nativeSetMemoryBaseline(handle, startMem.asrMb, startMem.currentRssMb);
+                VoxNexusAsrBridge.nativeStartStreamMode(handle, false);
+
+                final int step = 960; // 60 ms @ 16 kHz
                 int pos = 0;
-                while (pos < allPcm.length && isSimStreaming.get() && engineHandle == handle) {
+                int chunkIdx = 0;
+                while (pos < allPcm.length && engineHandle == handle) {
                     int len = Math.min(step, allPcm.length - pos);
                     short[] chunk = new short[len];
                     System.arraycopy(allPcm, pos, chunk, 0, len);
                     pos += len;
+                    chunkIdx++;
 
-                    long tChunk0 = System.currentTimeMillis();
                     String partial = VoxNexusAsrBridge.nativeAcceptStreamChunk(handle, chunk, len, metrics);
-                    double rtf = metrics[0];
-                    double ttft = metrics[1];
-                    boolean vadOn = metrics[4] > 0.5;
-                    uiHandler.post(() -> updateStreamingHud(partial, rtf, ttft, vadOn, false));
-
-                    long elapsed = System.currentTimeMillis() - tChunk0;
-                    long sleepMs = Math.max(5L, 55L - elapsed);
-                    Thread.sleep(sleepMs);
+                    if (chunkIdx % 8 == 0 && !partial.isEmpty()) {
+                        final String pTxt = partial;
+                        uiHandler.post(() -> setTranscriptDisplay(pTxt, false));
+                    }
                 }
                 String finalTxt = VoxNexusAsrBridge.nativeFinishStream(handle, metrics);
-                double cpuPct = telemetry.endInferenceWindowCpuPercent();
-                double rtf = metrics[0];
-                double ttft = metrics[1];
+                TelemetrySampler.MemoryBreakdown endMem = telemetry.currentMemoryBreakdown(true);
+
+                final double rtf = metrics[0];
+                final double ttft = metrics[1];
+                final double compMs = metrics[2];
+                final double audMs = metrics[3];
+                final int segs = Math.max(1, (int) Math.round(metrics[5]));
+                final double cpuAvg = metrics[7];
+                final double cpuPeak = metrics[8];
+                final double memAvg = (metrics[9] > 0.0) ? metrics[9] : endMem.asrMb;
+                final double memPeak = Math.max(metrics[10], Math.max(memAvg, endMem.asrMb));
+
                 uiHandler.post(() -> {
-                    isSimStreaming.set(false);
-                    resetStreamButtonsUi();
-                    tvMetricCpu.setText(String.format(Locale.US, "%.1f %%", cpuPct));
-                    updateStreamingHud(finalTxt, rtf, ttft, false, true);
+                    isBusy.set(false);
+                    hudAsrMemCurrentMb = endMem.asrMb;
+                    hudUiShellMb = endMem.uiShellMb;
+                    applyStreamingStepUi(
+                            finalTxt, rtf, ttft, compMs, audMs, false, segs,
+                            cpuAvg, cpuAvg, cpuPeak, memAvg, memPeak, true, true);
+                    pollSystemTelemetryNow();
+                    refreshAllControlsUi();
                 });
             } catch (Throwable t) {
-                Log.e(TAG, "Simulated streaming failed", t);
+                Log.e(TAG, "Streaming WAV execution failed", t);
                 uiHandler.post(() -> {
-                    isSimStreaming.set(false);
-                    resetStreamButtonsUi();
-                    tvModeSubStatus.setText("Streaming playback error: " + t.getMessage());
+                    isBusy.set(false);
+                    refreshAllControlsUi();
+                    tvModeSubStatus.setText("Streaming error: " + t.getMessage());
                 });
             }
         });
     }
 
-    private void stopStreamingSession() {
-        isMicRecording.set(false);
-        isSimStreaming.set(false);
-        resetStreamButtonsUi();
-    }
+    private void applyStreamingStepUi(
+            String text,
+            double rtf,
+            double firstTokenMs,
+            double computeMs,
+            double audioMs,
+            boolean vadActive,
+            int vadSegs,
+            double cpuCur,
+            double cpuAvg,
+            double cpuPeak,
+            double memAvg,
+            double memPeak,
+            boolean isFileRun,
+            boolean finished) {
+        hudRtf = rtf;
+        hudFirstTokenMs = (firstTokenMs >= 0.0) ? firstTokenMs : 0.0;
+        hudDecodeMs = computeMs;
+        hudAudioSec = audioMs / 1000.0;
+        hudAsrCpuCurrentPct = finished ? 0.0 : cpuCur;
+        hudAsrCpuAvgPct = cpuAvg;
+        hudAsrCpuPeakPct = Math.max(cpuPeak, cpuAvg);
+        hudAsrMemAvgMb = memAvg;
+        hudAsrMemPeakMb = Math.max(memPeak, memAvg);
+        hudVadSegments = Math.max(vadSegs, (text != null && !text.isEmpty()) ? 1 : 0);
+        hudHasRunStats = (audioMs > 0.0);
+        lastRunWasFile = isFileRun;
 
-    private void resetStreamButtonsUi() {
-        btnMicToggle.setText("● Start Live Mic");
-        btnMicToggle.setTextColor(Color.parseColor("#00E5A0"));
-        btnMicToggle.setBackground(roundedBg(Color.parseColor("#07281E"), Color.parseColor("#00E5A0"), 8));
-        btnStreamSample.setText("▶ Stream 4s Sample");
-    }
-
-    private void updateStreamingHud(String text, double rtf, double firstTokenMs, boolean vadActive, boolean finished) {
-        tvMetricRtf.setText(String.format(Locale.US, "%.3f", rtf));
-        if (firstTokenMs >= 0.0) {
-            tvMetricLatency.setText(String.format(Locale.US, "%.1f ms", firstTokenMs));
-            tvMetricLatencySub.setText("First-token latency (TTFT)");
-        }
-        tvMetricPss.setText(String.format(Locale.US, "%.1f MB", TelemetrySampler.readProcessPssMb()));
         if (vadActive) {
-            tvVadPill.setText("Silero VAD · Speech");
-            tvVadPill.setTextColor(Color.parseColor("#00E5A0"));
-            tvVadPill.setBackground(roundedBg(Color.parseColor("#07281E"), Color.parseColor("#00E5A0"), 99));
+            setVadPillState("VAD Speech", COL_OK_GREEN, withAlpha(COL_OK_GREEN, 34), COL_OK_GREEN);
         } else {
-            tvVadPill.setText(finished ? "Silero VAD · Done" : "Silero VAD · Silence");
-            tvVadPill.setTextColor(Color.parseColor("#94A3B8"));
-            tvVadPill.setBackground(roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 99));
+            setVadPillState(finished ? "VAD Done" : "VAD Silence", COL_TEXT_SECONDARY, COL_CARD_ELEVATED, COL_CARD_BORDER);
         }
+
         if (text != null && !text.isEmpty()) {
-            tvTranscript.setText(text);
+            setTranscriptDisplay(text, false);
         } else if (finished) {
-            tvTranscript.setText("(No speech detected)");
+            setTranscriptDisplay("(No speech detected)", true);
         }
+
         if (finished) {
             tvModeSubStatus.setText(String.format(Locale.US,
-                    "Streaming finished · RTF=%.3f · First-token=%.1f ms", rtf, Math.max(0.0, firstTokenMs)));
+                    "%s done · %.2fs audio · RTF %.4f · TTFT %.1f ms",
+                    isFileRun ? "Stream WAV" : "Live Mic",
+                    hudAudioSec,
+                    rtf,
+                    hudFirstTokenMs));
+        } else if (!isFileRun) {
+            tvModeSubStatus.setText(String.format(Locale.US,
+                    "Listening on Live Microphone (%.1fs captured) ...", hudAudioSec));
         }
+        refreshTelemetryHudUi();
     }
 
-    // ==================== Tab 2: Offline File + Silero VAD ====================
-
     private void runOfflineBuiltinSample() {
-        if (!ensureModelLoadedForAction()) return;
+        if (isConfigLocked()) return;
+        if (!ensureModelReadyOrTriggerLoad(this::runOfflineBuiltinSample)) return;
         try {
             File sampleWav = ModelRepository.getSampleWavFile(this, loadedLang);
             executeOfflineWavTranscription(sampleWav, sampleWav.getName());
@@ -1197,66 +1607,471 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void pickOfflineWavFile() {
-        if (!ensureModelLoadedForAction()) return;
+    private void pickWavFile(boolean forStreaming) {
+        if (isConfigLocked()) return;
+        if (!ensureModelReadyOrTriggerLoad(() -> pickWavFile(forStreaming))) return;
         Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         pick.addCategory(Intent.CATEGORY_OPENABLE);
-        pick.setType("audio/*");
-        startActivityForResult(pick, REQ_PICK_WAV_FILE);
+        pick.setType("*/*");
+        pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "audio/*", "audio/wav", "audio/x-wav", "audio/wave", "application/octet-stream"
+        });
+        startActivityForResult(pick, forStreaming ? REQ_PICK_WAV_STREAM : REQ_PICK_WAV_OFFLINE);
     }
 
     private void executeOfflineWavTranscription(File wavFile, String displayLabel) {
         final long handle = engineHandle;
-        if (handle == 0L) return;
+        if (handle == 0L || isConfigLocked()) return;
 
-        tvModeSubStatus.setText("Running Silero VAD segmentation & offline transcription on " + displayLabel + "...");
-        tvVadPill.setText("Silero VAD · Segmenting");
+        isBusy.set(true);
+        lastRunWasFile = true;
+        lastRunSourceLabel = displayLabel.replace(".wav", "");
+        refreshAllControlsUi();
+        setVadPillState("VAD Segmenting", COL_ACCENT_BLUE, withAlpha(COL_ACCENT_BLUE, 34), COL_ACCENT_BLUE);
+        tvModeSubStatus.setText("Transcribing " + displayLabel + " offline with Silero VAD ...");
 
         workerPool.execute(() -> {
-            double[] metrics = new double[5];
-            telemetry.beginInferenceWindow();
+            double[] metrics = new double[9];
+            TelemetrySampler.MemoryBreakdown startMem = telemetry.currentMemoryBreakdown(true);
+            VoxNexusAsrBridge.nativeSetMemoryBaseline(handle, startMem.asrMb, startMem.currentRssMb);
+
             String text = VoxNexusAsrBridge.nativeTranscribeWaveFileOffline(
                     handle, wavFile.getAbsolutePath(), metrics);
-            double cpuPct = telemetry.endInferenceWindowCpuPercent();
-            double pssMb = TelemetrySampler.readProcessPssMb();
+            TelemetrySampler.MemoryBreakdown endMem = telemetry.currentMemoryBreakdown(true);
 
-            double rtf = metrics[0];
-            double latencyMs = metrics[1];
-            double audioMs = metrics[2];
-            int vadSegments = (int) Math.round(metrics[3]);
-            double speechMs = metrics[4];
+            final double rtf = metrics[0];
+            final double latencyMs = metrics[1];
+            final double audioMs = metrics[2];
+            final int vadSegments = Math.max(1, (int) Math.round(metrics[3]));
+            final double speechMs = metrics[4];
+            final double cpuAvg = metrics[5];
+            final double cpuPeak = Math.max(metrics[6], cpuAvg);
+            final double memAvg = (metrics[7] > 0.0) ? metrics[7] : endMem.asrMb;
+            final double memPeak = Math.max(metrics[8], Math.max(memAvg, endMem.asrMb));
 
             uiHandler.post(() -> {
-                tvMetricRtf.setText(String.format(Locale.US, "%.3f", rtf));
-                tvMetricLatency.setText(String.format(Locale.US, "%.1f ms", latencyMs));
-                tvMetricLatencySub.setText("Whole-segment offline latency");
-                tvMetricPss.setText(String.format(Locale.US, "%.1f MB", pssMb));
-                tvMetricCpu.setText(String.format(Locale.US, "%.1f %%", cpuPct));
+                isBusy.set(false);
+                hudRtf = rtf;
+                hudFirstTokenMs = latencyMs;
+                hudDecodeMs = latencyMs;
+                hudAudioSec = audioMs / 1000.0;
+                hudVadSegments = vadSegments;
+                hudAsrCpuCurrentPct = 0.0;
+                hudAsrCpuAvgPct = cpuAvg;
+                hudAsrCpuPeakPct = cpuPeak;
+                hudAsrMemCurrentMb = endMem.asrMb;
+                hudUiShellMb = endMem.uiShellMb;
+                hudAsrMemAvgMb = memAvg;
+                hudAsrMemPeakMb = memPeak;
+                hudHasRunStats = (audioMs > 0.0);
+                lastRunWasFile = true;
 
-                tvVadPill.setText(String.format(Locale.US, "Silero VAD · %d seg(s)", Math.max(1, vadSegments)));
-                tvVadPill.setTextColor(Color.parseColor("#38BDF8"));
-                tvVadPill.setBackground(roundedBg(Color.parseColor("#0B243C"), Color.parseColor("#38BDF8"), 99));
-
+                setVadPillState(String.format(Locale.US, "VAD %d seg", vadSegments),
+                        COL_ACCENT_BLUE, withAlpha(COL_ACCENT_BLUE, 34), COL_ACCENT_BLUE);
                 tvModeSubStatus.setText(String.format(Locale.US,
-                        "Offline transcription complete (%s · %.2fs total · %.2fs active speech)",
-                        displayLabel, audioMs / 1000.0, speechMs / 1000.0));
-                tvTranscript.setText((text != null && !text.isEmpty()) ? text : "(No speech recognized)");
+                        "Offline done · %.2fs audio (%.2fs speech) · RTF %.4f",
+                        audioMs / 1000.0, speechMs / 1000.0, rtf));
+
+                if (text != null && !text.isEmpty()) {
+                    setTranscriptDisplay(text, false);
+                } else {
+                    setTranscriptDisplay("(No speech recognized)", true);
+                }
+                pollSystemTelemetryNow();
+                refreshAllControlsUi();
             });
         });
     }
 
-    private boolean ensureModelLoadedForAction() {
-        if (engineHandle != 0L && selectedLang.equals(loadedLang)) {
-            return true;
+    // ==================== Dialogs: Registration Notice & 4-Channel Model Manager ====================
+
+    private void dismissSafely(Dialog dlg) {
+        if (dlg != null && !isFinishing() && !isDestroyed()) {
+            try {
+                if (dlg.isShowing()) dlg.dismiss();
+            } catch (Throwable ignored) {
+            }
         }
-        File dir = ModelRepository.getModelDir(this, selectedLang);
-        if (ModelRepository.isModelCompleteWithLicenses(this, dir)) {
-            Toast.makeText(this, "Loading local model automatically, please wait...", Toast.LENGTH_SHORT).show();
-            loadSelectedModelAsync(null);
-        } else {
-            Toast.makeText(this, "No model loaded: please download from Hugging Face or import locally first.", Toast.LENGTH_LONG).show();
+    }
+
+    private void showRegistrationNoticeDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dlg.setCancelable(false);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         }
-        return false;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(18), dp(20), dp(18));
+        box.setBackground(roundedBg(COL_CARD_BG, COL_CARD_BORDER, 14));
+
+        TextView tvHead = new TextView(this);
+        tvHead.setText("Usage & Commercial Registration Notice");
+        tvHead.setTextColor(COL_OK_GREEN);
+        tvHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        tvHead.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(tvHead);
+
+        TextView tvMsg = new TextView(this);
+        tvMsg.setText("Free for evaluation. For commercial use, please register on our official website "
+                + "(or check commercial use on the Hugging Face gated model form).");
+        tvMsg.setTextColor(COL_TEXT_PRIMARY);
+        tvMsg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tvMsg.setLineSpacing(dp(3), 1.0f);
+        tvMsg.setPadding(0, dp(12), 0, dp(14));
+        box.addView(tvMsg);
+
+        Button btnReg = makeDialogActionBtn("Official Commercial Registration (voxnexus.ai)", "#10B981", "#07281E");
+        btnReg.setOnClickListener(v -> openUrl(ModelRepository.URL_COMMERCIAL_REGISTER));
+        box.addView(btnReg, btnMarginLp());
+
+        Button btnHf = makeDialogActionBtn("Get Models on Hugging Face", "#38BDF8", "#0B243C");
+        btnHf.setOnClickListener(v -> openUrl(ModelRepository.URL_HF_ORG));
+        box.addView(btnHf, btnMarginLp());
+
+        Button btnAck = makeDialogActionBtn("I Understand, Continue", "#F8FAFC", "#19263E");
+        btnAck.setOnClickListener(v -> {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_NOTICE_ACK, true)
+                    .apply();
+            dismissSafely(dlg);
+        });
+        box.addView(btnAck, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+
+        dlg.setContentView(box);
+        dlg.show();
+        if (dlg.getWindow() != null) {
+            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
+            dlg.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void showModelManagerDialog() {
+        if (isFinishing() || isDestroyed() || isConfigLocked()) return;
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(16), dp(18), dp(16));
+        box.setBackground(roundedBg(COL_CARD_BG, COL_CARD_BORDER, 14));
+
+        final String targetLang = selectedLang;
+        final String modelName = ModelRepository.getModelDisplayName(targetLang);
+        final String zipName = ModelRepository.getHfZipFileName(targetLang);
+        final File modelDir = ModelRepository.getModelDir(this, targetLang);
+        final boolean isInstalled = ModelRepository.isModelCompleteWithLicenses(this, modelDir);
+
+        TextView tvHead = new TextView(this);
+        tvHead.setText("Manage Models · " + modelName);
+        tvHead.setTextColor(COL_ACCENT_CYAN);
+        tvHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        tvHead.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(tvHead);
+
+        TextView tvStatus = new TextView(this);
+        tvStatus.setText(ModelRepository.describeModelDirStatus(this, targetLang));
+        tvStatus.setTextColor(COL_TEXT_SECONDARY);
+        tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvStatus.setLineSpacing(dp(2), 1.0f);
+        tvStatus.setPadding(0, dp(8), 0, dp(12));
+        box.addView(tvStatus);
+
+        // Channel 1a: Browser HF link
+        Button btnOpenHf = makeDialogActionBtn(
+                "1. Open Hugging Face (" + zipName + ")", "#38BDF8", "#0B243C");
+        btnOpenHf.setOnClickListener(v -> openUrl(ModelRepository.getHfRepoUrl(targetLang)));
+        box.addView(btnOpenHf, btnMarginLp());
+
+        // Channel 1b: Pick .zip archive
+        Button btnPickZip = makeDialogActionBtn(
+                "2. Import .zip Archive (" + zipName + ")", "#10B981", "#07281E");
+        btnPickZip.setOnClickListener(v -> {
+            dismissSafely(dlg);
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "application/zip", "application/x-zip", "application/x-zip-compressed",
+                    "multipart/x-zip", "application/octet-stream"
+            });
+            startActivityForResult(pick, REQ_IMPORT_MODEL_ZIP);
+        });
+        box.addView(btnPickZip, btnMarginLp());
+
+        // Channel 2: In-App HF_TOKEN Download
+        Button btnHfToken = makeDialogActionBtn(
+                "3. Download with HF_TOKEN (Auto Extract)", "#09D5EE", "#082732");
+        btnHfToken.setOnClickListener(v -> {
+            dismissSafely(dlg);
+            showHfTokenDownloadDialog();
+        });
+        box.addView(btnHfToken, btnMarginLp());
+
+        // Channel 3a: SAF Folder Picker
+        Button btnPickFolder = makeDialogActionBtn(
+                "4. Import Unzipped Model Folder (SAF)", "#A78BFA", "#1F1638");
+        btnPickFolder.setOnClickListener(v -> {
+            dismissSafely(dlg);
+            try {
+                Intent tree = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                tree.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(tree, REQ_IMPORT_MODEL_DIR);
+            } catch (Throwable t) {
+                Toast.makeText(this, "Folder picker unavailable on this ROM; use .zip or Loose Files.", Toast.LENGTH_LONG).show();
+            }
+        });
+        box.addView(btnPickFolder, btnMarginLp());
+
+        // Channel 3b: Multi-select Loose Files
+        Button btnPickLoose = makeDialogActionBtn(
+                "5. Import Loose Files (.mnn + tokens.txt)", "#F59E0B", "#2B2108");
+        btnPickLoose.setOnClickListener(v -> {
+            dismissSafely(dlg);
+            Toast.makeText(this, "Long-press to multi-select encoder.mnn, decoder.mnn, joiner.mnn, and tokens.txt.", Toast.LENGTH_LONG).show();
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(pick, REQ_IMPORT_LOOSE_FILES);
+        });
+        box.addView(btnPickLoose, btnMarginLp());
+
+        // Channel 4: Scan App External Dir (adb push / Files drop)
+        Button btnScanLocal = makeDialogActionBtn(
+                "6. Scan App Model Dir & Load (adb push)", "#E2E8F0", "#19263E");
+        btnScanLocal.setOnClickListener(v -> {
+            dismissSafely(dlg);
+            scanLocalAppModelDir(targetLang);
+        });
+        box.addView(btnScanLocal, btnMarginLp());
+
+        // Unload / Remove row when model is loaded or installed
+        if (engineHandle != 0L || isInstalled) {
+            LinearLayout maintRow = new LinearLayout(this);
+            maintRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mrLp.bottomMargin = dp(7);
+
+            if (engineHandle != 0L) {
+                Button btnUnload = makeDialogActionBtn("Unload RAM", "#CBD5E1", "#19263E");
+                btnUnload.setOnClickListener(v -> {
+                    dismissSafely(dlg);
+                    unloadEngineAsync(() -> tvModeSubStatus.setText("ASR engine unloaded from RAM (0.0 MB)."));
+                });
+                LinearLayout.LayoutParams ulLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+                if (isInstalled) ulLp.rightMargin = dp(6);
+                maintRow.addView(btnUnload, ulLp);
+            }
+
+            if (isInstalled) {
+                Button btnDelete = makeDialogActionBtn("Remove Files", "#F87171", "#351014");
+                btnDelete.setOnClickListener(v -> {
+                    dismissSafely(dlg);
+                    deleteInstalledModel(targetLang);
+                });
+                maintRow.addView(btnDelete, new LinearLayout.LayoutParams(0, dp(36), 1f));
+            }
+            box.addView(maintRow, mrLp);
+        }
+
+        Button btnClose = makeDialogActionBtn("Close", "#94A3B8", "#0F172A");
+        btnClose.setOnClickListener(v -> dismissSafely(dlg));
+        box.addView(btnClose, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
+
+        scroll.addView(box);
+        dlg.setContentView(scroll);
+        dlg.show();
+        if (dlg.getWindow() != null) {
+            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
+            dlg.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    private void scanLocalAppModelDir(final String targetLang) {
+        if (isConfigLocked()) return;
+        isBusy.set(true);
+        refreshAllControlsUi();
+        tvModeSubStatus.setText("Scanning " + ModelRepository.getModelDir(this, targetLang).getAbsolutePath() + " ...");
+
+        workerPool.execute(() -> {
+            try {
+                boolean found = ModelRepository.scanAndNormalizeLocalModelDir(MainActivity.this, targetLang);
+                uiHandler.post(() -> {
+                    isBusy.set(false);
+                    refreshAllControlsUi();
+                    if (found) {
+                        if (targetLang.equals(selectedLang)) {
+                            loadSelectedModelAsync(true, () -> Toast.makeText(
+                                    MainActivity.this, "Loaded " + ModelRepository.getModelDisplayName(targetLang) + " from local directory!", Toast.LENGTH_SHORT).show());
+                        }
+                    } else {
+                        String msg = ModelRepository.describeModelDirStatus(MainActivity.this, targetLang);
+                        tvModeSubStatus.setText("No complete model found in local app dir.");
+                        Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Throwable ex) {
+                uiHandler.post(() -> {
+                    isBusy.set(false);
+                    refreshAllControlsUi();
+                    tvModeSubStatus.setText("Local scan error: " + ex.getMessage());
+                    Toast.makeText(MainActivity.this, ex.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void deleteInstalledModel(final String targetLang) {
+        if (isConfigLocked()) return;
+        unloadEngineAsync(() -> {
+            ModelRepository.removeInstalledModel(MainActivity.this, targetLang);
+            refreshAllControlsUi();
+            refreshTelemetryHudUi();
+            tvModeSubStatus.setText("Removed local files for " + ModelRepository.getModelDisplayName(targetLang) + ".");
+        });
+    }
+
+    private void showHfTokenDownloadDialog() {
+        if (isFinishing() || isDestroyed() || isConfigLocked()) return;
+        Dialog dlg = new Dialog(this);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(16), dp(18), dp(16));
+        box.setBackground(roundedBg(COL_CARD_BG, COL_CARD_BORDER, 14));
+
+        final String targetLang = selectedLang;
+        final String modelName = ModelRepository.getModelDisplayName(targetLang);
+
+        TextView tvHead = new TextView(this);
+        tvHead.setText("Download Gated Model · " + modelName);
+        tvHead.setTextColor(COL_OK_GREEN);
+        tvHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        tvHead.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(tvHead);
+
+        TextView tvHint = new TextView(this);
+        tvHint.setText("Enter a Read-scoped Hugging Face token (hf_...) after unlocking the gated model repository on huggingface.co/voxnexusai:");
+        tvHint.setTextColor(COL_TEXT_SECONDARY);
+        tvHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tvHint.setPadding(0, dp(8), 0, dp(10));
+        box.addView(tvHint);
+
+        SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        EditText etToken = new EditText(this);
+        etToken.setHint("hf_xxxxxxxxxxxxxxxxxxxxxxxx");
+        etToken.setHintTextColor(COL_TEXT_MUTED);
+        etToken.setTextColor(COL_TEXT_PRIMARY);
+        etToken.setText(sp.getString(KEY_SAVED_HF_TOKEN, ""));
+        etToken.setSingleLine(true);
+        etToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        etToken.setPadding(dp(12), dp(10), dp(12), dp(10));
+        etToken.setBackground(roundedBg(COL_BG_CANVAS, COL_CARD_BORDER, 8));
+        box.addView(etToken);
+
+        ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(100);
+        pb.setProgress(0);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(12));
+        pbLp.topMargin = dp(12);
+        box.addView(pb, pbLp);
+
+        TextView tvProg = new TextView(this);
+        tvProg.setText("Ready (HTTPS from huggingface.co/voxnexusai)");
+        tvProg.setTextColor(COL_TEXT_SECONDARY);
+        tvProg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvProg.setPadding(0, dp(6), 0, dp(12));
+        box.addView(tvProg);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button btnCancel = makeDialogActionBtn("Cancel", "#94A3B8", "#19263E");
+        btnCancel.setOnClickListener(v -> dismissSafely(dlg));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(40), 0.8f);
+        clp.rightMargin = dp(8);
+        btnRow.addView(btnCancel, clp);
+
+        Button btnStart = makeDialogActionBtn("Download", "#10B981", "#07281E");
+        btnRow.addView(btnStart, new LinearLayout.LayoutParams(0, dp(40), 1.2f));
+        box.addView(btnRow);
+
+        btnStart.setOnClickListener(v -> {
+            final String token = etToken.getText().toString().trim();
+            if (token.isEmpty()) {
+                tvProg.setTextColor(COL_DANGER_RED);
+                tvProg.setText("Please enter your Hugging Face token (starts with hf_).");
+                return;
+            }
+            sp.edit().putString(KEY_SAVED_HF_TOKEN, token).apply();
+            dlg.setCancelable(false);
+            dlg.setCanceledOnTouchOutside(false);
+            isBusy.set(true);
+            refreshAllControlsUi();
+            btnStart.setEnabled(false);
+            btnCancel.setEnabled(false);
+            tvProg.setTextColor(COL_ACCENT_BLUE);
+            tvProg.setText("Connecting to Hugging Face...");
+
+            new Thread(() -> {
+                try {
+                    ModelRepository.downloadFromHuggingFace(
+                            MainActivity.this,
+                            targetLang,
+                            token,
+                            (file, idx, total, read, len) -> uiHandler.post(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                int filePct = (len > 0) ? (int) ((read * 100L) / len) : 50;
+                                int overall = ((idx - 1) * 100 + filePct) / Math.max(1, total);
+                                pb.setProgress(Math.min(100, overall));
+                                tvProg.setText(String.format(Locale.US,
+                                        "Downloading [%d/%d] %s (%.2f MB)",
+                                        idx, total, file, read / (1024.0 * 1024.0)));
+                            }));
+                    uiHandler.post(() -> {
+                        isBusy.set(false);
+                        dismissSafely(dlg);
+                        refreshAllControlsUi();
+                        loadSelectedModelAsync(true, () -> Toast.makeText(
+                                MainActivity.this, modelName + " downloaded and loaded!", Toast.LENGTH_SHORT).show());
+                    });
+                } catch (Throwable ex) {
+                    uiHandler.post(() -> {
+                        isBusy.set(false);
+                        dlg.setCancelable(true);
+                        refreshAllControlsUi();
+                        btnStart.setEnabled(true);
+                        btnCancel.setEnabled(true);
+                        tvProg.setTextColor(COL_DANGER_RED);
+                        tvProg.setText(ex.getMessage());
+                    });
+                }
+            }, "hf-model-downloader").start();
+        });
+
+        dlg.setContentView(box);
+        dlg.show();
+        if (dlg.getWindow() != null) {
+            int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
+            dlg.getWindow().setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
     }
 
     // ==================== Automated Real-Device Verification (--es auto_test_lang zh|en) ====================
@@ -1266,11 +2081,23 @@ public class MainActivity extends Activity {
         final String overrideModelDir = intent.getStringExtra("model_override_dir");
         final String importPath = intent.getStringExtra("auto_test_import_path");
         final boolean clearFirst = intent.getBooleanExtra("auto_test_clear_first", false);
-        final int threads = intent.getIntExtra("auto_test_threads", defaultInferenceThreads());
+        final int threads = Math.max(1, Math.min(8, intent.getIntExtra("auto_test_threads", selectedThreads)));
+        final String modeArg = intent.getStringExtra("auto_test_mode");
+        final String testMode = (modeArg != null && !modeArg.isEmpty()) ? modeArg.toLowerCase(Locale.US) : "both";
+        final boolean holdBusyLock = intent.getBooleanExtra("auto_test_hold_lock", false);
 
         selectedLang = lang;
-        updateLanguageSelectionUi(false);
-        tvModeSubStatus.setText("Running automated on-device verification (auto_test_lang=" + lang + ")...");
+        selectedThreads = threads;
+        if ("offline".equals(testMode)) {
+            activeTab = 1;
+        } else {
+            activeTab = 0;
+        }
+        resetRunTelemetryForConfigChange();
+        isBusy.set(true);
+        refreshAllControlsUi();
+        refreshTelemetryHudUi();
+        tvModeSubStatus.setText("Running automated verification (" + lang + ", " + threads + "T, " + testMode + ")...");
 
         workerPool.execute(() -> {
             JSONObject report = new JSONObject();
@@ -1278,6 +2105,16 @@ public class MainActivity extends Activity {
             if (extAutoDir != null && !extAutoDir.exists()) extAutoDir.mkdirs();
 
             try {
+                joinMicThreadQuietly();
+                long prev = engineHandle;
+                engineHandle = 0L;
+                loadedLang = null;
+                loadedThreads = 0;
+                if (prev != 0L) {
+                    VoxNexusAsrBridge.nativeDestroyEngine(prev);
+                }
+                telemetry.recordUiBaselineIfUnloaded(false);
+
                 if (clearFirst) {
                     ModelRepository.deleteRecursive(ModelRepository.getModelDir(this, lang));
                 }
@@ -1290,17 +2127,16 @@ public class MainActivity extends Activity {
                         ? new File(overrideModelDir)
                         : ModelRepository.getModelDir(this, lang);
 
-                boolean complete = ModelRepository.isModelCompleteWithLicenses(this, modelDir);
-                if (!complete) {
+                if (overrideModelDir == null || overrideModelDir.isEmpty()) {
+                    ModelRepository.scanAndNormalizeLocalModelDir(this, lang);
+                }
+
+                if (!ModelRepository.isModelCompleteWithLicenses(this, modelDir)) {
                     throw new IllegalStateException("Model incomplete in " + modelDir.getAbsolutePath());
                 }
 
                 File vadFile = ModelRepository.ensureBundledAssetsUnpacked(this);
                 File sampleWav = ModelRepository.getSampleWavFile(this, lang);
-
-                long prev = engineHandle;
-                engineHandle = 0L;
-                if (prev != 0L) VoxNexusAsrBridge.nativeDestroyEngine(prev);
 
                 long h = VoxNexusAsrBridge.nativeCreateEngine(
                         modelDir.getAbsolutePath(), vadFile.getAbsolutePath(), threads);
@@ -1309,82 +2145,168 @@ public class MainActivity extends Activity {
                 }
                 engineHandle = h;
                 loadedLang = lang;
+                loadedThreads = threads;
                 double coldLoadMs = VoxNexusAsrBridge.nativeGetLastLoadMs(h);
                 lastColdLoadMs = coldLoadMs;
 
-                short[] pcm = ModelRepository.readMono16kWavPcm16(sampleWav);
-                double[] streamMetrics = new double[6];
-                VoxNexusAsrBridge.nativeStartStream(h);
-                telemetry.beginInferenceWindow();
-                int step = 960;
-                boolean anyVadDetected = false;
-                for (int pos = 0; pos < pcm.length; pos += step) {
-                    int n = Math.min(step, pcm.length - pos);
-                    short[] chunk = new short[n];
-                    System.arraycopy(pcm, pos, chunk, 0, n);
-                    VoxNexusAsrBridge.nativeAcceptStreamChunk(h, chunk, n, streamMetrics);
-                    if (streamMetrics[4] > 0.5) anyVadDetected = true;
-                }
-                String streamText = VoxNexusAsrBridge.nativeFinishStream(h, streamMetrics);
-                double streamCpuPct = telemetry.endInferenceWindowCpuPercent();
-                double streamPssMb = TelemetrySampler.readProcessPssMb();
+                TelemetrySampler.MemoryBreakdown postLoadMem = telemetry.currentMemoryBreakdown(true);
+                VoxNexusAsrBridge.nativeSetMemoryBaseline(h, postLoadMem.asrMb, postLoadMem.currentRssMb);
 
-                double[] offlineMetrics = new double[5];
-                telemetry.beginInferenceWindow();
-                String offlineText = VoxNexusAsrBridge.nativeTranscribeWaveFileOffline(
-                        h, sampleWav.getAbsolutePath(), offlineMetrics);
-                double offlineCpuPct = telemetry.endInferenceWindowCpuPercent();
-                double offlinePssMb = TelemetrySampler.readProcessPssMb();
+                boolean runStream = !"offline".equals(testMode);
+                boolean runOffline = !"streaming".equals(testMode);
+
+                String streamText = "";
+                double[] streamMetrics = new double[11];
+                double streamEndAsrMb = postLoadMem.asrMb;
+                double streamPssMb = postLoadMem.totalPssMb;
+                boolean anyVadDetected = false;
+
+                if (runStream) {
+                    short[] pcm = ModelRepository.readMono16kWavPcm16(sampleWav);
+                    TelemetrySampler.MemoryBreakdown sm0 = telemetry.currentMemoryBreakdown(true);
+                    VoxNexusAsrBridge.nativeSetMemoryBaseline(h, sm0.asrMb, sm0.currentRssMb);
+                    VoxNexusAsrBridge.nativeStartStreamMode(h, false);
+                    int step = 960;
+                    for (int pos = 0; pos < pcm.length; pos += step) {
+                        int n = Math.min(step, pcm.length - pos);
+                        short[] chunk = new short[n];
+                        System.arraycopy(pcm, pos, chunk, 0, n);
+                        VoxNexusAsrBridge.nativeAcceptStreamChunk(h, chunk, n, streamMetrics);
+                        if (streamMetrics[4] > 0.5) anyVadDetected = true;
+                    }
+                    streamText = VoxNexusAsrBridge.nativeFinishStream(h, streamMetrics);
+                    TelemetrySampler.MemoryBreakdown sm1 = telemetry.currentMemoryBreakdown(true);
+                    streamEndAsrMb = sm1.asrMb;
+                    streamPssMb = sm1.totalPssMb;
+                    if (streamMetrics[9] <= 0.0) streamMetrics[9] = sm1.asrMb;
+                    streamMetrics[10] = Math.max(streamMetrics[10], Math.max(streamMetrics[9], sm1.asrMb));
+                }
+
+                String offlineText = "";
+                double[] offlineMetrics = new double[9];
+                double offlineEndAsrMb = postLoadMem.asrMb;
+                double offlinePssMb = postLoadMem.totalPssMb;
+
+                if (runOffline) {
+                    TelemetrySampler.MemoryBreakdown om0 = telemetry.currentMemoryBreakdown(true);
+                    VoxNexusAsrBridge.nativeSetMemoryBaseline(h, om0.asrMb, om0.currentRssMb);
+                    offlineText = VoxNexusAsrBridge.nativeTranscribeWaveFileOffline(
+                            h, sampleWav.getAbsolutePath(), offlineMetrics);
+                    TelemetrySampler.MemoryBreakdown om1 = telemetry.currentMemoryBreakdown(true);
+                    offlineEndAsrMb = om1.asrMb;
+                    offlinePssMb = om1.totalPssMb;
+                    if (offlineMetrics[7] <= 0.0) offlineMetrics[7] = om1.asrMb;
+                    offlineMetrics[8] = Math.max(offlineMetrics[8], Math.max(offlineMetrics[7], om1.asrMb));
+                }
+
+                TelemetrySampler.SystemTelemetry sysSt = telemetry.pollSystemTelemetry(this, true);
 
                 report.put("status", "PASS");
+                report.put("pid", android.os.Process.myPid());
                 report.put("package", getPackageName());
                 report.put("lang", lang);
+                report.put("mode", testMode);
                 report.put("device_model", Build.MODEL);
                 report.put("device_brand", Build.BRAND);
                 report.put("android_release", Build.VERSION.RELEASE);
                 report.put("sdk_int", Build.VERSION.SDK_INT);
                 report.put("supported_abis", String.join(",", Build.SUPPORTED_ABIS));
                 report.put("threads", threads);
+                report.put("sys_logical_cores", sysSt.logicalCores);
+                report.put("sys_cpu_mode", sysSt.sysCpuMode);
+                report.put("sys_cpu_pct", round2(sysSt.sysCpuPct));
+                report.put("sys_mem_used_gb", round2(sysSt.sysMemUsedGb));
+                report.put("sys_mem_total_gb", round2(sysSt.sysMemTotalGb));
+                report.put("ui_shell_mb", round2(sysSt.memory.uiShellMb));
+                report.put("asr_mem_resident_mb", round2(sysSt.memory.asrMb));
                 report.put("model_dir", modelDir.getAbsolutePath());
                 report.put("license_present", new File(modelDir, "LICENSE").isFile());
                 report.put("notice_present", new File(modelDir, "NOTICE").isFile());
                 report.put("silero_vad_present", vadFile.isFile());
                 report.put("cold_load_ms", round2(coldLoadMs));
 
-                JSONObject streamObj = new JSONObject();
-                streamObj.put("rtf", round4(streamMetrics[0]));
-                streamObj.put("first_token_latency_ms", round2(streamMetrics[1]));
-                streamObj.put("compute_ms", round2(streamMetrics[2]));
-                streamObj.put("audio_ms", round2(streamMetrics[3]));
-                streamObj.put("vad_detected", anyVadDetected || streamMetrics[5] > 0);
-                streamObj.put("pss_mb", round2(streamPssMb));
-                streamObj.put("cpu_pct", round2(streamCpuPct));
-                streamObj.put("text", streamText);
-                report.put("streaming", streamObj);
+                if (runStream) {
+                    JSONObject streamObj = new JSONObject();
+                    streamObj.put("rtf", round4(streamMetrics[0]));
+                    streamObj.put("first_token_latency_ms", round2(streamMetrics[1]));
+                    streamObj.put("compute_ms", round2(streamMetrics[2]));
+                    streamObj.put("audio_ms", round2(streamMetrics[3]));
+                    streamObj.put("vad_detected", anyVadDetected || streamMetrics[5] > 0);
+                    streamObj.put("asr_cpu_avg_pct", round2(streamMetrics[7]));
+                    streamObj.put("asr_cpu_peak_pct", round2(streamMetrics[8]));
+                    streamObj.put("asr_mem_avg_mb", round2(streamMetrics[9]));
+                    streamObj.put("asr_mem_peak_mb", round2(streamMetrics[10]));
+                    streamObj.put("pss_mb", round2(streamPssMb));
+                    streamObj.put("cpu_pct", round2(streamMetrics[7]));
+                    streamObj.put("text", streamText);
+                    report.put("streaming", streamObj);
+                }
 
-                JSONObject offObj = new JSONObject();
-                offObj.put("rtf", round4(offlineMetrics[0]));
-                offObj.put("latency_ms", round2(offlineMetrics[1]));
-                offObj.put("audio_ms", round2(offlineMetrics[2]));
-                offObj.put("vad_segments", (int) Math.round(offlineMetrics[3]));
-                offObj.put("speech_ms", round2(offlineMetrics[4]));
-                offObj.put("pss_mb", round2(offlinePssMb));
-                offObj.put("cpu_pct", round2(offlineCpuPct));
-                offObj.put("text", offlineText);
-                report.put("offline", offObj);
+                if (runOffline) {
+                    JSONObject offObj = new JSONObject();
+                    offObj.put("rtf", round4(offlineMetrics[0]));
+                    offObj.put("latency_ms", round2(offlineMetrics[1]));
+                    offObj.put("audio_ms", round2(offlineMetrics[2]));
+                    offObj.put("vad_segments", (int) Math.round(offlineMetrics[3]));
+                    offObj.put("speech_ms", round2(offlineMetrics[4]));
+                    offObj.put("asr_cpu_avg_pct", round2(offlineMetrics[5]));
+                    offObj.put("asr_cpu_peak_pct", round2(offlineMetrics[6]));
+                    offObj.put("asr_mem_avg_mb", round2(offlineMetrics[7]));
+                    offObj.put("asr_mem_peak_mb", round2(offlineMetrics[8]));
+                    offObj.put("pss_mb", round2(offlinePssMb));
+                    offObj.put("cpu_pct", round2(offlineMetrics[5]));
+                    offObj.put("text", offlineText);
+                    report.put("offline", offObj);
+                }
 
-                final double uiRtf = offlineMetrics[0];
-                final double uiLat = offlineMetrics[1];
-                final double uiPss = Math.max(streamPssMb, offlinePssMb);
-                final double uiCpu = Math.max(streamCpuPct, offlineCpuPct);
+                final String fStreamText = streamText;
+                final String fOfflineText = offlineText;
+                final double fStreamEndMem = streamEndAsrMb;
+                final double fOfflineEndMem = offlineEndAsrMb;
+
                 uiHandler.post(() -> {
-                    updateLanguageSelectionUi(false);
-                    tvMetricRtf.setText(String.format(Locale.US, "%.3f", uiRtf));
-                    tvMetricLatency.setText(String.format(Locale.US, "%.1f ms", uiLat));
-                    tvMetricPss.setText(String.format(Locale.US, "%.1f MB", uiPss));
-                    tvMetricCpu.setText(String.format(Locale.US, "%.1f %%", uiCpu));
-                    tvModeSubStatus.setText("Automated verification PASSED (" + lang + ") · Streaming + Offline + Silero VAD");
-                    tvTranscript.setText("[Streaming] " + streamText + "\n[Offline] " + offlineText);
+                    isBusy.set(holdBusyLock);
+                    lastRunSourceLabel = sampleWav.getName().replace(".wav", "");
+                    if ("streaming".equals(testMode)) {
+                        hudAsrMemCurrentMb = fStreamEndMem;
+                        applyStreamingStepUi(
+                                fStreamText, streamMetrics[0], streamMetrics[1], streamMetrics[2],
+                                streamMetrics[3], false, Math.max(1, (int) Math.round(streamMetrics[5])),
+                                streamMetrics[7], streamMetrics[7], streamMetrics[8],
+                                streamMetrics[9], streamMetrics[10], true, true);
+                    } else if ("offline".equals(testMode)) {
+                        hudRtf = offlineMetrics[0];
+                        hudFirstTokenMs = offlineMetrics[1];
+                        hudDecodeMs = offlineMetrics[1];
+                        hudAudioSec = offlineMetrics[2] / 1000.0;
+                        hudVadSegments = Math.max(1, (int) Math.round(offlineMetrics[3]));
+                        hudAsrCpuCurrentPct = 0.0;
+                        hudAsrCpuAvgPct = offlineMetrics[5];
+                        hudAsrCpuPeakPct = offlineMetrics[6];
+                        hudAsrMemCurrentMb = fOfflineEndMem;
+                        hudAsrMemAvgMb = offlineMetrics[7];
+                        hudAsrMemPeakMb = offlineMetrics[8];
+                        hudHasRunStats = true;
+                        lastRunWasFile = true;
+                        setVadPillState("VAD " + hudVadSegments + " seg",
+                                COL_ACCENT_BLUE, withAlpha(COL_ACCENT_BLUE, 34), COL_ACCENT_BLUE);
+                        setTranscriptDisplay(fOfflineText, false);
+                        tvModeSubStatus.setText(String.format(Locale.US,
+                                "Offline done · %.2fs audio · RTF %.4f", hudAudioSec, hudRtf));
+                    } else {
+                        hudAsrMemCurrentMb = fStreamEndMem;
+                        applyStreamingStepUi(
+                                fStreamText, streamMetrics[0], streamMetrics[1], streamMetrics[2],
+                                streamMetrics[3], false, Math.max(1, (int) Math.round(streamMetrics[5])),
+                                streamMetrics[7], streamMetrics[7], streamMetrics[8],
+                                streamMetrics[9], streamMetrics[10], true, true);
+                        setTranscriptDisplay("[Stream] " + fStreamText + "\n[Offline] " + fOfflineText, false);
+                        tvModeSubStatus.setText(String.format(Locale.US,
+                                "Auto-Test PASS (%s · %dT) · Stream RTF %.4f · Offline RTF %.4f",
+                                lang, threads, streamMetrics[0], offlineMetrics[0]));
+                    }
+                    pollSystemTelemetryNow();
+                    refreshAllControlsUi();
                 });
             } catch (Throwable t) {
                 Log.e(TAG, "Auto-test failed for lang=" + lang, t);
@@ -1394,13 +2316,22 @@ public class MainActivity extends Activity {
                     report.put("error", t.toString());
                 } catch (Throwable ignored) {
                 }
+                uiHandler.post(() -> {
+                    isBusy.set(false);
+                    refreshAllControlsUi();
+                    tvModeSubStatus.setText("Auto-test FAIL: " + t.getMessage());
+                });
             }
 
             String jsonLine = report.toString();
             Log.i(TAG, "VOXNEXUS_AUTO_TEST_JSON: " + jsonLine);
 
+            String suffix = ("both".equals(testMode)) ? lang : (lang + "_" + testMode + "_" + threads + "t");
             if (extAutoDir != null) {
                 writeAtomicUtf8(new File(extAutoDir, "result_" + lang + ".json"), jsonLine + "\n");
+                if (!suffix.equals(lang)) {
+                    writeAtomicUtf8(new File(extAutoDir, "result_" + suffix + ".json"), jsonLine + "\n");
+                }
             }
             File intAutoDir = new File(getFilesDir(), "auto_test");
             if (!intAutoDir.exists()) intAutoDir.mkdirs();
@@ -1453,17 +2384,22 @@ public class MainActivity extends Activity {
         if (requestCode == REQ_IMPORT_MODEL_ZIP) {
             if (singleUri == null) return;
             final String targetLang = selectedLang;
+            isBusy.set(true);
+            refreshAllControlsUi();
             tvModeSubStatus.setText("Extracting and verifying model ZIP archive...");
             workerPool.execute(() -> {
                 try {
                     ModelRepository.importFromZipUri(MainActivity.this, singleUri, targetLang);
                     uiHandler.post(() -> {
-                        updateLanguageSelectionUi(false);
-                        loadSelectedModelAsync(() -> Toast.makeText(
+                        isBusy.set(false);
+                        refreshAllControlsUi();
+                        loadSelectedModelAsync(true, () -> Toast.makeText(
                                 MainActivity.this, "Model ZIP archive imported and loaded!", Toast.LENGTH_SHORT).show());
                     });
                 } catch (Throwable ex) {
                     uiHandler.post(() -> {
+                        isBusy.set(false);
+                        refreshAllControlsUi();
                         tvModeSubStatus.setText("ZIP import failed: " + ex.getMessage());
                         Toast.makeText(MainActivity.this, ex.getMessage(), Toast.LENGTH_LONG).show();
                     });
@@ -1472,17 +2408,22 @@ public class MainActivity extends Activity {
         } else if (requestCode == REQ_IMPORT_MODEL_DIR) {
             if (singleUri == null) return;
             final String targetLang = selectedLang;
+            isBusy.set(true);
+            refreshAllControlsUi();
             tvModeSubStatus.setText("Scanning selected model folder and copying weights...");
             workerPool.execute(() -> {
                 try {
                     ModelRepository.importFromDocumentTreeUri(MainActivity.this, singleUri, targetLang);
                     uiHandler.post(() -> {
-                        updateLanguageSelectionUi(false);
-                        loadSelectedModelAsync(() -> Toast.makeText(
+                        isBusy.set(false);
+                        refreshAllControlsUi();
+                        loadSelectedModelAsync(true, () -> Toast.makeText(
                                 MainActivity.this, "Model folder imported and loaded!", Toast.LENGTH_SHORT).show());
                     });
                 } catch (Throwable ex) {
                     uiHandler.post(() -> {
+                        isBusy.set(false);
+                        refreshAllControlsUi();
                         tvModeSubStatus.setText("Folder import failed: " + ex.getMessage());
                         Toast.makeText(MainActivity.this, ex.getMessage(), Toast.LENGTH_LONG).show();
                     });
@@ -1503,15 +2444,18 @@ public class MainActivity extends Activity {
             if (pickedUris.isEmpty()) return;
 
             final String targetLang = selectedLang;
+            isBusy.set(true);
+            refreshAllControlsUi();
             tvModeSubStatus.setText("Importing " + pickedUris.size() + " selected model file(s)...");
             workerPool.execute(() -> {
                 try {
                     ModelRepository.LooseImportResult res =
                             ModelRepository.importFromLooseFileUris(MainActivity.this, pickedUris, targetLang);
                     uiHandler.post(() -> {
-                        updateLanguageSelectionUi(false);
+                        isBusy.set(false);
+                        refreshAllControlsUi();
                         if (res.complete) {
-                            loadSelectedModelAsync(() -> Toast.makeText(
+                            loadSelectedModelAsync(true, () -> Toast.makeText(
                                     MainActivity.this, res.message, Toast.LENGTH_SHORT).show());
                         } else {
                             tvModeSubStatus.setText(res.message);
@@ -1520,20 +2464,35 @@ public class MainActivity extends Activity {
                     });
                 } catch (Throwable ex) {
                     uiHandler.post(() -> {
+                        isBusy.set(false);
+                        refreshAllControlsUi();
                         tvModeSubStatus.setText("Loose file import failed: " + ex.getMessage());
                         Toast.makeText(MainActivity.this, ex.getMessage(), Toast.LENGTH_LONG).show();
                     });
                 }
             });
-        } else if (requestCode == REQ_PICK_WAV_FILE) {
+        } else if (requestCode == REQ_PICK_WAV_OFFLINE || requestCode == REQ_PICK_WAV_STREAM) {
             if (singleUri == null) return;
+            final boolean forStream = (requestCode == REQ_PICK_WAV_STREAM);
+            isBusy.set(true);
+            refreshAllControlsUi();
             workerPool.execute(() -> {
                 try {
                     File localWav = ModelRepository.copyContentUriToTempWav(MainActivity.this, singleUri);
-                    uiHandler.post(() -> executeOfflineWavTranscription(localWav, "Selected WAV"));
+                    uiHandler.post(() -> {
+                        isBusy.set(false);
+                        if (forStream) {
+                            executeStreamingWavFile(localWav, "Selected WAV");
+                        } else {
+                            executeOfflineWavTranscription(localWav, "Selected WAV");
+                        }
+                    });
                 } catch (Throwable ex) {
-                    uiHandler.post(() -> Toast.makeText(
-                            MainActivity.this, "Failed reading WAV: " + ex.getMessage(), Toast.LENGTH_LONG).show());
+                    uiHandler.post(() -> {
+                        isBusy.set(false);
+                        refreshAllControlsUi();
+                        Toast.makeText(MainActivity.this, "Failed reading WAV: " + ex.getMessage(), Toast.LENGTH_LONG).show();
+                    });
                 }
             });
         }

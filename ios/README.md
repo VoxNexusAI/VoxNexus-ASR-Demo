@@ -17,8 +17,8 @@
 
 | Track | Channel & Artifact | Target Users & Installation Flow |
 | --- | --- | --- |
-| **Track A: Official TestFlight *(Recommended)*** | **[`Join TestFlight Public Beta`](https://testflight.apple.com/join/jUEGs7RE)**<br>(`ai.voxnexus.openasr` `v0.1.0 Build 2`) | General iOS / iPadOS users install in one tap via Apple TestFlight with zero Xcode or sideloading setup. Includes opaque 24-bit RGB `1024x1024` `AppIcon`, `PrivacyInfo.xcprivacy`, and `ITSAppUsesNonExemptEncryption = false`. |
-| **Track B: Open-Source Release** | **GitHub Releases**<br>`VoxNexus-OpenASR-v0.1.0-ios-unsigned.ipa` (`5.8 MB`, `SHA-256: 33ec3f2da731981e2cd7ae9bef710da961ece7d8ecbb85cb5ae242e857573a08`) | Developers, QA labs, and power users:<br>- **TrollStore**: Installs directly via its clean ad-hoc Mach-O signature.<br>- **AltStore / SideStore / Sideloadly / Feather**: Re-signs cleanly with any free or paid personal Apple ID.<br>- **Xcode Source Build**: Build & deploy directly via `./scripts/fetch-prebuilt-sdk.sh`. |
+| **Track A: Official TestFlight *(Recommended)*** | **[`Join TestFlight Public Beta`](https://testflight.apple.com/join/jUEGs7RE)**<br>(`ai.voxnexus.openasr` `v0.1.0 Build 3`) | General iOS / iPadOS users install in one tap via Apple TestFlight with zero Xcode or sideloading setup. Includes opaque 24-bit RGB `1024x1024` `AppIcon`, `PrivacyInfo.xcprivacy`, and `ITSAppUsesNonExemptEncryption = false`. |
+| **Track B: Open-Source Release** | **GitHub Releases**<br>`VoxNexus-OpenASR-v0.1.0-ios-unsigned.ipa` (`5.82 MiB`, `SHA-256: 6555c3da47dbad73fb73da35e93cd147a1cda8ce0a399beca361e8fda1a7b0c7`) | Developers, QA labs, and power users:<br>- **TrollStore**: Installs directly via its clean ad-hoc Mach-O signature.<br>- **AltStore / SideStore / Sideloadly / Feather**: Re-signs cleanly with any free or paid personal Apple ID.<br>- **Xcode Source Build**: Build & deploy directly via `./scripts/fetch-prebuilt-sdk.sh`. |
 
 ---
 
@@ -176,5 +176,5 @@ Neither the repository nor the compiled `.ipa` bundles ASR weights. Inside **`Vo
 | **`en-stream` (`60 ms` chunks + VAD)** | `VoxNexus-ASR-en-24M-v1` | `134.5 ms` | `38.1 ms` | `164.2 ms` | **`0.0410`** | `51.8 MB` | **PASS** |
 | **`en-offline` (VAD + 1-shot decode)** | `VoxNexus-ASR-en-24M-v1` | *(shared)* | — | `114.6 ms` | **`0.0286`** | `52.4 MB` | **PASS** |
 
-- **Physical Device Build Verification (`iphoneos` `arm64`)**: `VoxNexus-OpenASR-v0.1.0-ios-unsigned.ipa` (`5.8 MB`, `arm64` Mach-O, `SHA-256: 33ec3f2da731981e2cd7ae9bef710da961ece7d8ecbb85cb5ae242e857573a08`, `0` bundled ASR `.mnn` weights) compiled and linked with zero warnings.
+- **Physical Device Build Verification (`iphoneos` `arm64`)**: `VoxNexus-OpenASR-v0.1.0-ios-unsigned.ipa` (`5.82 MiB`, `arm64` Mach-O, `SHA-256: 6555c3da47dbad73fb73da35e93cd147a1cda8ce0a399beca361e8fda1a7b0c7`, `0` bundled ASR `.mnn` weights) compiled and linked with zero warnings.
 - **Physical iPhone Reference (`iPhone 16 Pro`, `Apple A18 Pro 3nm`, iOS 26.5 `arm64`, `2T`, `AISHELL-100`)**: `VoxNexus-sherpa-mnn` achieves **`0.0126`** streaming `RTF` (`11.1 ms` `P50` active chunk), **`0.0131`** offline `RTF`, **`49.9 ms`** cold load, and **`82.3 MiB`** peak `phys_footprint` (for official multi-scenario `Open VN` accuracy, see the [`VoxNexus-ASR-zh-28M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1) and [`VoxNexus-ASR-en-24M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1) model cards).
