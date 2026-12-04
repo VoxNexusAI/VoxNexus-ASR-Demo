@@ -168,6 +168,9 @@ final class AppViewModel: ObservableObject {
     private var liveMicContinuation: AsyncStream<[Float]>.Continuation?
     private var liveMicConsumerTask: Task<Void, Never>?
     private var didRunStartupHook = false
+    #if os(macOS)
+    private var activeOpenPanel: NSOpenPanel?
+    #endif
 
     init() {
         self.zhStatus = ModelRepository.shared.status(for: .zh)
@@ -236,8 +239,10 @@ final class AppViewModel: ObservableObject {
 
     func presentFileImporter(for purpose: FileImportPurpose) {
         activeImportPurpose = purpose
+        #if os(macOS)
+        presentMacOpenPanel(for: purpose)
+        #else
         // Dismiss active sheet first on iOS so system fileImporter presents cleanly
-        #if os(iOS)
         if showModelManagerSheet {
             showModelManagerSheet = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -245,9 +250,91 @@ final class AppViewModel: ObservableObject {
             }
             return
         }
-        #endif
         showFileImporter = true
+        #endif
     }
+
+    #if os(macOS)
+    private func presentMacOpenPanel(for purpose: FileImportPurpose) {
+        errorMessage = nil
+        let reopenManagerOnCancel = showModelManagerSheet
+        if showModelManagerSheet {
+            showModelManagerSheet = false
+        }
+        let delay: TimeInterval = reopenManagerOnCancel ? 0.28 : 0.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            let panel = NSOpenPanel()
+            panel.allowsOtherFileTypes = false
+            panel.treatsFilePackagesAsDirectories = false
+            panel.allowsMultipleSelection = purpose.allowsMultipleSelection
+
+            switch purpose {
+            case .modelZip:
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = false
+                panel.allowedContentTypes = [.zip, .archive]
+                panel.title = "Select \(self.selectedLanguage.zipFileName)"
+                panel.message = "Choose \(self.selectedLanguage.zipFileName) (\(self.selectedLanguage.archiveSizeLabel)) to extract and install locally."
+                panel.prompt = "Import .zip"
+            case .modelFolder:
+                panel.canChooseFiles = false
+                panel.canChooseDirectories = true
+                panel.title = "Select Unzipped \(self.selectedLanguage.fullModelId) Folder"
+                panel.message = "Choose a folder containing encoder.mnn, decoder.mnn, joiner.mnn, and tokens.txt."
+                panel.prompt = "Import Folder"
+            case .modelLooseFiles:
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = false
+                panel.title = "Select \(self.selectedLanguage.fullModelId) Model Files"
+                panel.message = "Multi-select encoder.mnn, decoder.mnn, joiner.mnn, and tokens.txt."
+                panel.prompt = "Import Files"
+            case .customAudioStreaming:
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = false
+                panel.allowedContentTypes = [.wav, .audio]
+                panel.title = "Select Audio File for Streaming ASR"
+                panel.prompt = "Transcribe"
+            case .customAudioOffline:
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = false
+                panel.allowedContentTypes = [.wav, .audio]
+                panel.title = "Select Audio File for Offline ASR"
+                panel.prompt = "Transcribe"
+            }
+
+            self.activeOpenPanel = panel
+            NSApp.activate(ignoringOtherApps: true)
+
+            let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let selectedURLs = panel.urls
+                    self.activeOpenPanel = nil
+                    if response == .OK, !selectedURLs.isEmpty {
+                        self.handleFileImportResult(.success(selectedURLs))
+                    } else if reopenManagerOnCancel {
+                        self.showModelManagerSheet = true
+                    }
+                }
+            }
+
+            if let hostWindow = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil })
+                ?? NSApp.mainWindow
+                ?? NSApp.keyWindow {
+                panel.beginSheetModal(for: hostWindow, completionHandler: completion)
+            } else {
+                panel.begin(completionHandler: completion)
+            }
+        }
+    }
+
+    func openLocalDropFolderInFinder(language: AsrLanguage) {
+        let dropDir = repo.documentsDropDir(for: language)
+        try? FileManager.default.createDirectory(at: dropDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dropDir.path)
+    }
+    #endif
 
     func handleFileImportResult(_ result: Result<[URL], Error>) {
         switch result {
@@ -317,8 +404,12 @@ final class AppViewModel: ObservableObject {
             let outcome = try repo.scanLocalDropDirectory(for: language)
             refreshModelStatuses()
             statusBanner = outcome.summary
-            if outcome.status.isInstalled && language == selectedLanguage {
-                Task { await preloadActiveModelIfAvailable(forceReload: true) }
+            if outcome.status.isInstalled {
+                if language == selectedLanguage {
+                    Task { await preloadActiveModelIfAvailable(forceReload: true) }
+                }
+            } else {
+                errorMessage = outcome.summary
             }
         } catch {
             errorMessage = error.localizedDescription

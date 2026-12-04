@@ -13,7 +13,7 @@ struct ModelManagerSheet: View {
             BrandPalette.bgCanvas.ignoresSafeArea()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Model Manager · \(vm.selectedLanguage.fullModelId)")
@@ -62,6 +62,38 @@ struct ModelManagerSheet: View {
                         }
                     }
 
+                    if let err = vm.errorMessage, !err.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(BrandPalette.dangerRed)
+                            Text(err)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(BrandPalette.textPrimary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                vm.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(BrandPalette.textSecondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(10)
+                        .background(BrandPalette.dangerRed.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BrandPalette.dangerRed.opacity(0.45), lineWidth: 1))
+                    } else if vm.isBusy {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(vm.statusBanner)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(BrandPalette.accentCyan)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(10)
+                        .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 8))
+                    }
+
                     // Gate & License Banner
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Gated Model Access & Commercial Registration")
@@ -97,7 +129,7 @@ struct ModelManagerSheet: View {
                             .foregroundStyle(BrandPalette.accentCyan)
                         }
                     }
-                    .padding(12)
+                    .padding(10)
                     .background(BrandPalette.cardBg, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(BrandPalette.cardBorder, lineWidth: 1))
 
@@ -195,7 +227,7 @@ struct ModelManagerSheet: View {
 
                     // Channel 4: Scan Local Drop Directory
                     #if os(macOS)
-                    let dropPath = (ModelRepository.shared.documentsDropDir(for: vm.selectedLanguage).path as NSString).abbreviatingWithTildeInPath
+                    let dropPath = ModelRepository.shared.documentsDropDir(for: vm.selectedLanguage).path
                     #else
                     let dropPath = "On My iPhone/VoxNexus OpenASR/models/\(vm.selectedLanguage.rawValue)"
                     #endif
@@ -205,6 +237,20 @@ struct ModelManagerSheet: View {
                         detail: "Drop model files or \(vm.selectedLanguage.zipFileName) into \(dropPath) and tap Scan."
                     ) {
                         HStack(spacing: 10) {
+                            #if os(macOS)
+                            Button {
+                                vm.openLocalDropFolderInFinder(language: vm.selectedLanguage)
+                            } label: {
+                                Label("Open Folder in Finder", systemImage: "folder.badge.gearshape")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(BrandPalette.cardElevated, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(BrandPalette.textPrimary)
+                            #endif
+
                             Button {
                                 vm.scanLocalDropFolder(language: vm.selectedLanguage)
                             } label: {
@@ -233,11 +279,11 @@ struct ModelManagerSheet: View {
                         }
                     }
                 }
-                .padding(16)
+                .padding(13)
             }
         }
         #if os(macOS)
-        .frame(width: 710, height: 685)
+        .frame(width: 720, height: 700)
         #endif
         .preferredColorScheme(.dark)
     }
@@ -248,7 +294,7 @@ struct ModelManagerSheet: View {
         detail: String,
         @ViewBuilder actions: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(number)
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -265,7 +311,7 @@ struct ModelManagerSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             actions()
         }
-        .padding(12)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(BrandPalette.cardBg, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(BrandPalette.cardBorder, lineWidth: 1))

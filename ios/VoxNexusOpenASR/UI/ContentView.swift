@@ -83,6 +83,7 @@ struct ContentView: View {
             LegalPrivacySheet()
                 .environmentObject(vm)
         }
+        #if !os(macOS)
         .fileImporter(
             isPresented: $vm.showFileImporter,
             allowedContentTypes: vm.activeImportPurpose.allowedTypes,
@@ -90,6 +91,7 @@ struct ContentView: View {
         ) { result in
             vm.handleFileImportResult(result)
         }
+        #endif
     }
 
     // MARK: - macOS Desktop Layout
