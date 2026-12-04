@@ -64,7 +64,7 @@ VoxNexus-ASR-Demo/
 
 | Directory | Application / Target | OS & CPU Architecture | Distribution Channels & Release Artifacts (`v0.1.0`) | Illustrated Guide |
 | --- | --- | --- | --- | --- |
-| **[`macos/`](macos/)** | `VoxNexus OpenASR`<br>(`ai.voxnexus.openasr`) | macOS `13.0+` Universal<br>Apple Silicon (`arm64`) + Intel (`x86_64`) | **Recommended (Notarized DMG)**: `VoxNexus-OpenASR-v0.1.0-macos-universal.dmg` (`9.75 MiB`, permanent standalone install)<br>`SHA-256: 98e2d3331c39075bcd3062e2dd484bc743ec0617b27ac83b5ded338ae7c5fcc7`<br>**Optional TestFlight**: [`testflight.apple.com/join/jUEGs7RE`](https://testflight.apple.com/join/jUEGs7RE) (`Build 3`) | [`macos/README.md`](macos/README.md) |
+| **[`macos/`](macos/)** | `VoxNexus OpenASR`<br>(`ai.voxnexus.openasr`) | macOS `13.0+` Universal<br>Apple Silicon (`arm64`) + Intel (`x86_64`) | **Recommended (Notarized DMG)**: `VoxNexus-OpenASR-v0.1.0-macos-universal.dmg` (`9.78 MiB`, permanent standalone install)<br>`SHA-256: f703e1e06837fb2a3773bb6fd9b0d48d9113a032fab28a63f67b820b75ff8772`<br>**Optional TestFlight**: [`testflight.apple.com/join/jUEGs7RE`](https://testflight.apple.com/join/jUEGs7RE) (`Build 4`) | [`macos/README.md`](macos/README.md) |
 | **[`ios/`](ios/)** | `VoxNexus OpenASR`<br>(`ai.voxnexus.openasr`) | iOS / iPadOS `16.0+`<br>`iphoneos` (`arm64`) + Simulator | **Recommended (1-Tap TestFlight)**: **[`Join iOS TestFlight Public Beta`](https://testflight.apple.com/join/jUEGs7RE)** (`Build 2`)<br>**Alternative (Unsigned IPA)**: `VoxNexus-OpenASR-v0.1.0-ios-unsigned.ipa` (`5.79 MiB`, TrollStore / Sideload)<br>`SHA-256: 33ec3f2da731981e2cd7ae9bef710da961ece7d8ecbb85cb5ae242e857573a08` | [`ios/README.md`](ios/README.md) |
 | **[`android/`](android/)** | `VoxNexus ASR`<br>(`ai.voxnexus.asr.demo`) | Android `7.0+` (`API 24-35`)<br>`arm64-v8a` (16 KB) + `armeabi-v7a` | `VoxNexus-ASR-Android-v0.1.0.apk` (`6.76 MiB`, V2+V3 Signed)<br>`SHA-256: 982ec793d5a557bf1b6b19d5c1d860bf59280d9ee630bba721c8fbcc3979dd6e` | [`android/README.md`](android/README.md) |
 | **[`windows/`](windows/)** | `VoxNexusOpenASR.exe`<br>(Native Win32 + GDI+) | Windows `10 / 11` `x86_64` `PE32+`<br>*(Zero `.NET` / VC++ Redist DLLs)* | `VoxNexus-OpenASR-v0.1.0-windows-x64.zip` (`5.88 MiB`)<br>`SHA-256: 643fb9407fdc7e30a6a6462df43780ab011f286d20f041b526a5009a74b0b769` | [`windows/README.md`](windows/README.md) |
@@ -226,7 +226,7 @@ flowchart LR
 
 ### Personal & Team Self-Hosted Web Deployment (`web/`)
 
-Unlike the multi-baseline public cloud comparison Space (`VoxNexus-ASR-Space`), **[`web/`](web/README.md)** is purpose-built for **lightweight personal workstations, home labs, and air-gapped enterprise intranets**:
+Unlike the multi-baseline public cloud comparison Space ([`voxnexusai/voxnexus-asr-demo`](https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo)), **[`web/`](web/README.md)** is purpose-built for **lightweight personal workstations, home labs, and air-gapped enterprise intranets**:
 
 1. **Option A — 1-Command Local Workstation Launch (`macOS` & `Linux`, Zero Docker Required)**:
    ```bash

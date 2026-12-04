@@ -147,7 +147,7 @@ flowchart TD
     HF_EN["HF Model: voxnexusai/VoxNexus-ASR-en-24M-v1 (VoxNexus-ASR-en-mnn.zip 24.50 MiB)"]
     ENG["C/C++ Runtime: VoxNexusAI/VoxNexus-sherpa-mnn v0.1.0 (16 KB Aligned arm64 & armv7 SDKs)"]
     AND["Android Client: VoxNexusAI/VoxNexus-ASR-Demo/android v0.1.0 (Universal APK 6.76 MiB + Silero VAD)"]
-    SPC["Web Space: VoxNexusAI/VoxNexus-ASR-Space -> voxnexusai/voxnexus-asr-demo (Side-by-Side Arena)"]
+    SPC["Web Space: voxnexusai/voxnexus-asr-demo (Side-by-Side Arena)"]
 
     REG -. "Gated Access & Commercial Registration" .-> HF_ZH
     REG -. "Gated Access & Commercial Registration" .-> HF_EN
@@ -169,7 +169,7 @@ flowchart TD
 | **4. Bundled Voice Activity Detector** | `Silero VAD` | MIT | `silero_vad.mnn` (bundled in APK) | `app/src/main/assets/vad/silero_vad.mnn` (unpacked automatically on first launch) | MIT |
 | **5. Chinese `.zip` Model Bundle** | [`voxnexusai/VoxNexus-ASR-zh-28M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1) | `v1` | `VoxNexus-ASR-zh-mnn.zip` (`29.51 MiB`)<br>`SHA-256: 1fb560b15c0a6ed0...` | Imported at runtime into `/sdcard/Android/data/ai.voxnexus.asr.demo/files/models/zh/` | VoxNexus ASR Community 1.0 |
 | **6. English `.zip` Model Bundle** | [`voxnexusai/VoxNexus-ASR-en-24M-v1`](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1) | `v1` | `VoxNexus-ASR-en-mnn.zip` (`24.50 MiB`)<br>`SHA-256: 5669503f4cb00074...` | Imported at runtime into `/sdcard/Android/data/ai.voxnexus.asr.demo/files/models/en/` | VoxNexus ASR Community 1.0 |
-| **7. Companion Web Arena Space** | [`VoxNexusAI/VoxNexus-ASR-Space`](https://github.com/VoxNexusAI/VoxNexus-ASR-Space) | `v0.1.0` | [`voxnexusai/voxnexus-asr-demo`](https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo) | Zero-install browser evaluation & multi-model comparison | Apache-2.0 |
+| **7. Companion Web Arena Space** | [`voxnexusai/voxnexus-asr-demo`](https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo) | — | Hosted browser evaluation & baseline arena | Zero-install browser evaluation & multi-model comparison | — |
 
 ---
 

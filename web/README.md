@@ -19,7 +19,7 @@
 **Turnkey personal and team-intranet Gradio web deployment suite for 100% private streaming (`60 ms`) and offline speech recognition across Linux (`x86_64` & `arm64`) and macOS (`arm64` & `x86_64`), powered directly by [`VoxNexusAI/VoxNexus-sherpa-mnn`](https://github.com/VoxNexusAI/VoxNexus-sherpa-mnn) `v0.1.0` via Python `ctypes` and MIT-licensed [`Silero VAD`](https://github.com/snakers4/silero-vad).**
 
 - **Self-Hosted Personal Studio (`web/`)**: Launches locally in **1 command** (`./run-local.sh`) or via **Docker Compose** (`docker compose up --build -d`) with zero heavy baseline model dependencies.
-- **Live Cloud Multi-Model Arena**: <https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo> ([`VoxNexusAI/VoxNexus-ASR-Space`](https://github.com/VoxNexusAI/VoxNexus-ASR-Space))
+- **Live Cloud Multi-Model Arena**: <https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo>
 - **Chinese Single-File `.zip` (`29.51 MiB`)**: <https://huggingface.co/voxnexusai/VoxNexus-ASR-zh-28M-v1>
 - **English Single-File `.zip` (`24.50 MiB`)**: <https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1>
 - **Commercial License Registration**: <https://voxnexus.ai/community-license/register>
@@ -131,7 +131,7 @@ docker compose -f web/docker-compose.yml up --build -d
 | **`web/` (This Directory)** | Personal laptops, private team intranets, air-gapped servers | Lightweight single-engine **`VoxNexus-sherpa-mnn`** (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`) + `Silero VAD` | `./run-local.sh` / `docker compose up -d` |
 | **Public Hugging Face Space** | Zero-install browser evaluation & side-by-side baseline benchmarking | Multi-engine comparison Arena (`VoxNexus-ASR` MNN W8 vs. `sherpa-onnx` Zipformer / Paraformer / SenseVoice baselines) | [`huggingface.co/spaces/voxnexusai/voxnexus-asr-demo`](https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo) |
 
-To duplicate the full multi-baseline comparison Space onto your own Hugging Face account, visit [`https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo`](https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo) (source code at [`VoxNexusAI/VoxNexus-ASR-Space`](https://github.com/VoxNexusAI/VoxNexus-ASR-Space)).
+To evaluate the full multi-baseline comparison Space in your browser, visit [`https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo`](https://huggingface.co/spaces/voxnexusai/voxnexus-asr-demo).
 
 ---
 
